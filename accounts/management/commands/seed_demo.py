@@ -71,11 +71,11 @@ class Command(BaseCommand):
         settings.phone = "9289975453"
         settings.email = "hrbp@kalpanatraders.com"
         settings.website = "https://www.kalpanatraders.com"
-        settings.bank_name = "Kotak Mahindra Bank"
-        settings.bank_account_name = "Kalpna Traders"
-        settings.bank_account_number = "8550172123"
-        settings.bank_ifsc = "KKBK0005028"
-        settings.bank_branch = "Harsha Mall, Greater Noida, 201308"
+        settings.bank_name = "HDFC Bank"
+        settings.bank_account_name = "Kalpana Traders"
+        settings.bank_account_number = "50200102740671"
+        settings.bank_ifsc = "HDFC0002845"
+        settings.bank_branch = "SHOP NO.2, GROUND FLOOR, SECTOR OMEGA-1/P2, OPP AWHO, GREATER NOIDA - 201306, UTTAR PRADESH"
         settings.default_gst = Decimal("18")
         settings.pi_prefix = "QT"
         settings.default_terms = (
