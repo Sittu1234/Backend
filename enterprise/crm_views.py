@@ -650,6 +650,64 @@ class LeadViewSet(viewsets.ModelViewSet):
         return res
 
     @action(detail=False, methods=["post"])
+    def bulk(self, request):
+        user = request.user
+        if not (
+            user.is_admin
+            or user.is_digital_marketing
+            or user.is_manager
+            or user.is_sales
+            or user.is_counselling
+        ):
+            raise PermissionDenied("You cannot add leads.")
+        seed_crm()
+        category = BusinessCategory.objects.filter(pk=request.data.get("category")).first()
+        source = request.data.get("source") or "direct"
+        campaign = Campaign.objects.filter(pk=request.data.get("campaign")).first() if request.data.get("campaign") else None
+        campaign_name = request.data.get("campaign_name") or (campaign.name if campaign else "")
+        assigned = User.objects.filter(pk=request.data.get("assigned_to")).first() if request.data.get("assigned_to") else None
+        rows = request.data.get("leads") or []
+        created, failed = [], []
+        for i, raw in enumerate(rows, start=1):
+            payload = raw if isinstance(raw, dict) else {}
+            mobile = valid_mobile(payload.get("mobile"))
+            name = (payload.get("company_name") or payload.get("contact_person") or "").strip()
+            if not name and not mobile:
+                continue
+            if not mobile:
+                failed.append({"row": i, "error": "Mobile number required", "payload": payload})
+                continue
+            if not name:
+                failed.append({"row": i, "error": "Name required", "payload": payload})
+                continue
+            contact = (payload.get("contact_person") or name).strip()
+            lead = Lead(
+                company_name=name,
+                contact_person=contact,
+                mobile=mobile,
+                whatsapp=valid_mobile(payload.get("whatsapp")) or mobile,
+                email=(payload.get("email") or "").strip(),
+                city=(payload.get("city") or "").strip(),
+                state=(payload.get("state") or "").strip(),
+                pincode=(payload.get("pincode") or "").strip(),
+                address=(payload.get("address") or "").strip(),
+                product_interest=(payload.get("product_interest") or "").strip(),
+                notes=(payload.get("notes") or "").strip(),
+                source=source,
+                category=category,
+                campaign=campaign,
+                campaign_name=campaign_name,
+                assigned_to=assigned,
+                created_by=user,
+            )
+            lead.priority_score = score_lead(lead)
+            lead.save()
+            apply_assignment_rules(lead)
+            log_activity_row(lead, LeadActivity.Kind.CREATED, "Lead created from bulk table", user=user)
+            created.append({"row": i, "id": lead.id, "lead_number": lead.lead_number})
+        return Response({"created": len(created), "failed": failed, "leads": created})
+
+    @action(detail=False, methods=["post"])
     def import_preview(self, request):
         return self._import(request, confirm=False)
 
