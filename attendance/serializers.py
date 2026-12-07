@@ -1,5 +1,6 @@
 from rest_framework import serializers
 
+from .services import gps_schema_ready
 from .models import (
     Attendance,
     AttendanceCorrection,
@@ -44,6 +45,22 @@ class AttendanceSerializer(serializers.ModelSerializer):
             "updated_at",
         )
         read_only_fields = ("id", "marked_by", "created_at", "updated_at")
+
+    def get_fields(self):
+        fields = super().get_fields()
+        if not gps_schema_ready():
+            for key in (
+                "midday_at",
+                "late_minutes",
+                "early_checkout_minutes",
+                "working_minutes",
+                "is_late",
+                "missing_events",
+                "office",
+                "office_name",
+            ):
+                fields.pop(key, None)
+        return fields
 
 
 class AttendanceEventSerializer(serializers.ModelSerializer):

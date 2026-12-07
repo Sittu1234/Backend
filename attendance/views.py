@@ -2,6 +2,7 @@ import csv
 from datetime import datetime, timedelta
 from io import StringIO
 
+from django.db import DatabaseError
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import viewsets
@@ -35,6 +36,8 @@ from .services import (
     apply_correction,
     can_configure_attendance,
     can_review_attendance,
+    gps_schema_ready,
+    legacy_punch,
     mark_attendance_event,
     now_local,
     refresh_day,
@@ -82,7 +85,18 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     ordering_fields = ["date", "check_in"]
 
     def get_queryset(self):
-        qs = Attendance.objects.select_related("user", "marked_by", "office")
+        if gps_schema_ready():
+            qs = Attendance.objects.select_related("user", "marked_by", "office")
+        else:
+            qs = Attendance.objects.defer(
+                "midday_at",
+                "late_minutes",
+                "early_checkout_minutes",
+                "working_minutes",
+                "is_late",
+                "missing_events",
+                "office",
+            ).select_related("user", "marked_by")
         user = self.request.user
         if can_review_attendance(user):
             if user.role == User.Role.MANAGER and not user.is_admin:
@@ -106,9 +120,22 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         )
 
     def _event_or_error(self, request, event_type):
+        if not gps_schema_ready():
+            try:
+                return Response(legacy_punch(request.user, event_type))
+            except ValidationError as exc:
+                detail = exc.detail
+                if isinstance(detail, dict):
+                    return Response({"detail": str(detail.get("detail") or detail)}, status=400)
+                return Response({"detail": str(detail)}, status=400)
         gps = _gps_payload(request)
         try:
             rec, event = mark_attendance_event(request, event_type, **gps)
+        except DatabaseError:
+            try:
+                return Response(legacy_punch(request.user, event_type))
+            except ValidationError as exc:
+                return Response({"detail": str(getattr(exc, "detail", exc))}, status=400)
         except ValidationError as exc:
             detail = exc.detail
             if isinstance(detail, dict):
@@ -151,18 +178,32 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def today(self, request):
-        rec = Attendance.objects.filter(user=request.user, date=_today()).first()
+        rec = self.get_queryset().filter(user=request.user, date=_today()).first()
+        att = AttendanceSerializer(rec).data if rec else None
+        if not gps_schema_ready():
+            return Response(
+                {
+                    "attendance": att,
+                    "events": [],
+                    "settings": None,
+                    "offices": [],
+                    "server_time": now_local().isoformat(),
+                    "timezone": "Asia/Kolkata",
+                    **(att or {}),
+                }
+            )
         events = AttendanceEvent.objects.filter(user=request.user, date=_today())
         settings = AttendanceSettings.load()
         offices = OfficeLocation.objects.filter(is_active=True)
         return Response(
             {
-                "attendance": AttendanceSerializer(rec).data if rec else None,
+                "attendance": att,
                 "events": AttendanceEventSerializer(events, many=True).data,
                 "settings": AttendanceSettingsSerializer(settings).data,
                 "offices": OfficeLocationSerializer(offices, many=True).data,
                 "server_time": now_local().isoformat(),
                 "timezone": "Asia/Kolkata",
+                **(att or {}),
             }
         )
 

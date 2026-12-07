@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -17,6 +17,20 @@ from .models import (
     AttendanceSettings,
     OfficeLocation,
 )
+
+
+_GPS_SCHEMA = None
+
+
+def gps_schema_ready():
+    """False until attendance.0002 has been applied (avoids 500s on live DB)."""
+    global _GPS_SCHEMA
+    if _GPS_SCHEMA is None:
+        try:
+            _GPS_SCHEMA = "attendance_attendanceevent" in connection.introspection.table_names()
+        except Exception:
+            _GPS_SCHEMA = False
+    return _GPS_SCHEMA
 
 
 def now_local():
@@ -93,6 +107,84 @@ def _notify_admins(kind_title, body, link="/attendance"):
 
     for admin in User.objects.filter(is_active=True, role=User.Role.ADMIN):
         notify(admin, Notification.Kind.SYSTEM, kind_title, body, link=link)
+
+
+def _fmt_time(value):
+    if not value:
+        return None
+    if hasattr(value, "strftime"):
+        return value.strftime("%H:%M:%S")
+    return str(value)[:8]
+
+
+def legacy_punch(user, event_type):
+    """Time-only punch against the original attendance table (pre-GPS migration)."""
+    now = now_local()
+    day = now.date()
+    clock = now.time().replace(microsecond=0)
+    ts = now
+    with connection.cursor() as c:
+        c.execute(
+            "SELECT id, check_in, check_out, status FROM attendance_attendance WHERE user_id = %s AND date = %s",
+            [user.pk, day],
+        )
+        row = c.fetchone()
+        if event_type == "check_in":
+            if row and row[1]:
+                raise ValidationError({"detail": "Already checked in today."})
+            if row:
+                c.execute(
+                    "UPDATE attendance_attendance SET check_in = %s, status = %s, marked_by_id = %s, updated_at = %s WHERE id = %s",
+                    [clock, "present", user.pk, ts, row[0]],
+                )
+                rec_id = row[0]
+            elif connection.vendor == "postgresql":
+                c.execute(
+                    """
+                    INSERT INTO attendance_attendance
+                        (user_id, date, check_in, status, notes, marked_by_id, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    [user.pk, day, clock, "present", "", user.pk, ts, ts],
+                )
+                rec_id = c.fetchone()[0]
+            else:
+                c.execute(
+                    """
+                    INSERT INTO attendance_attendance
+                        (user_id, date, check_in, status, notes, marked_by_id, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    [user.pk, day, clock, "present", "", user.pk, ts, ts],
+                )
+                rec_id = c.lastrowid
+            return {
+                "id": rec_id,
+                "user": user.pk,
+                "date": day.isoformat(),
+                "check_in": clock.strftime("%H:%M:%S"),
+                "check_out": _fmt_time(row[2]) if row else None,
+                "status": "present",
+            }
+        if event_type == "check_out":
+            if not row or not row[1]:
+                raise ValidationError({"detail": "Check in first."})
+            if row[2]:
+                raise ValidationError({"detail": "Already checked out today."})
+            c.execute(
+                "UPDATE attendance_attendance SET check_out = %s, updated_at = %s WHERE id = %s",
+                [clock, ts, row[0]],
+            )
+            return {
+                "id": row[0],
+                "user": user.pk,
+                "date": day.isoformat(),
+                "check_in": _fmt_time(row[1]),
+                "check_out": clock.strftime("%H:%M:%S"),
+                "status": row[3] or "present",
+            }
+        raise ValidationError({"detail": "Midday verification needs the GPS attendance migration on the server."})
 
 
 def refresh_day(user, day, settings=None):
@@ -174,11 +266,12 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
             raise ValidationError({"detail": "Morning check-in is required before check-out."})
 
     open_t, close_t = window_for(event_type, settings)
-    if not _time_in_window(clock, open_t, close_t):
+    outside_window = not _time_in_window(clock, open_t, close_t)
+    if outside_window and event_type == AttendanceEvent.EventType.MIDDAY:
         _record_attempt(user, day, event_type, latitude, longitude, accuracy, None, "window", "Attendance window expired or not open yet.")
         raise ValidationError(
             {
-                "detail": f"The {event_type.replace('_', ' ')} window is {open_t.strftime('%H:%M')}–{close_t.strftime('%H:%M')} (Asia/Kolkata)."
+                "detail": f"The midday verification window is {open_t.strftime('%H:%M')}–{close_t.strftime('%H:%M')} (Asia/Kolkata)."
             }
         )
 
@@ -191,7 +284,8 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
         except (TypeError, ValueError):
             raise ValidationError({"detail": "Invalid GPS coordinates."})
 
-    if settings.require_gps and (lat is None or lng is None):
+    has_office = OfficeLocation.objects.filter(is_active=True).exists()
+    if settings.require_gps and has_office and (lat is None or lng is None):
         raise ValidationError({"detail": "GPS location is required to mark attendance."})
 
     office, distance = None, None
@@ -203,49 +297,54 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
     if lat is not None:
         office, distance = nearest_office(lat, lng)
         if not office:
-            raise ValidationError({"detail": "No office location is configured. Ask Admin to set the office geofence."})
-        gps_status = AttendanceEvent.GpsStatus.OK
-        if acc is not None and acc > settings.max_accuracy_m:
-            gps_status = AttendanceEvent.GpsStatus.INACCURATE
-            _record_attempt(user, day, event_type, lat, lng, acc, distance, "accuracy", "GPS accuracy is insufficient.")
-            raise ValidationError(
-                {"detail": f"GPS accuracy is {int(acc)} m. Required within {settings.max_accuracy_m} m. Move outdoors and retry."}
-            )
-        inside = distance <= office.radius_m
-        if not inside:
-            gps_status = AttendanceEvent.GpsStatus.OUTSIDE
-            _record_attempt(
-                user,
-                day,
-                event_type,
-                lat,
-                lng,
-                acc,
-                distance,
-                "geofence",
-                f"Outside office by {int(distance)} m (allowed {office.radius_m} m).",
-            )
-            _notify_admins(
-                "Outside geofence attempt",
-                f"{user.name} tried {event_type.replace('_', ' ')} {int(distance)} m from {office.name}.",
-            )
-            raise ValidationError(
-                {
-                    "detail": "You are outside the office location.",
-                    "code": "OUTSIDE_GEOFENCE",
-                    "distance_m": round(distance, 1),
-                    "radius_m": office.radius_m,
-                    "office": office.name,
-                }
-            )
-        if distance and distance > 50000:
+            gps_status = AttendanceEvent.GpsStatus.UNAVAILABLE
             flagged = True
-            flag_reason = "Distance from office exceeds 50 km; possible spoofed location."
-            gps_status = AttendanceEvent.GpsStatus.SUSPECT
-        if acc is not None and acc < 1:
-            flagged = True
-            flag_reason = (flag_reason + " ").strip() + "Unusually precise GPS reading flagged for review."
-            gps_status = AttendanceEvent.GpsStatus.SUSPECT
+            flag_reason = "Office geofence is not configured. Time was recorded without distance check."
+        else:
+            gps_status = AttendanceEvent.GpsStatus.OK
+            if acc is not None and acc > settings.max_accuracy_m:
+                gps_status = AttendanceEvent.GpsStatus.INACCURATE
+                _record_attempt(user, day, event_type, lat, lng, acc, distance, "accuracy", "GPS accuracy is insufficient.")
+                raise ValidationError(
+                    {
+                        "detail": f"GPS accuracy is {int(acc)} m. Required within {settings.max_accuracy_m} m. Move outdoors and retry."
+                    }
+                )
+            inside = distance is not None and distance <= office.radius_m
+            if not inside:
+                gps_status = AttendanceEvent.GpsStatus.OUTSIDE
+                _record_attempt(
+                    user,
+                    day,
+                    event_type,
+                    lat,
+                    lng,
+                    acc,
+                    distance,
+                    "geofence",
+                    f"Outside office by {int(distance or 0)} m (allowed {office.radius_m} m).",
+                )
+                _notify_admins(
+                    "Outside geofence attempt",
+                    f"{user.name} tried {event_type.replace('_', ' ')} {int(distance or 0)} m from {office.name}.",
+                )
+                raise ValidationError(
+                    {
+                        "detail": "You are outside the office location.",
+                        "code": "OUTSIDE_GEOFENCE",
+                        "distance_m": round(distance, 1) if distance is not None else None,
+                        "radius_m": office.radius_m,
+                        "office": office.name,
+                    }
+                )
+            if distance and distance > 50000:
+                flagged = True
+                flag_reason = "Distance from office exceeds 50 km; possible spoofed location."
+                gps_status = AttendanceEvent.GpsStatus.SUSPECT
+            if acc is not None and acc < 1:
+                flagged = True
+                flag_reason = (flag_reason + " ").strip() + "Unusually precise GPS reading flagged for review."
+                gps_status = AttendanceEvent.GpsStatus.SUSPECT
 
     address = ""
     if lat is not None:
