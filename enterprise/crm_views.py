@@ -338,6 +338,8 @@ class LeadViewSet(viewsets.ModelViewSet):
         apply_assignment_rules(lead)
         lead.priority_score = score_lead(lead)
         lead.save(update_fields=["priority_score"])
+        # Same mobile + same category is flagged in duplicate_check; create still allowed
+        # so one customer can inquire in Scooter and Battery separately.
         log_activity(user, "create", "Lead", lead.id, f"Created {lead.lead_number}")
         log_activity_row(lead, LeadActivity.Kind.CREATED, "Lead created", user=user)
         if lead.assigned_to:
@@ -431,6 +433,26 @@ class LeadViewSet(viewsets.ModelViewSet):
                     for h in history
                 ],
             }
+        )
+
+    @action(detail=True, methods=["get"])
+    def related(self, request, pk=None):
+        lead = self.get_object()
+        qs = scoped_leads(request.user).filter(mobile=lead.mobile).exclude(pk=lead.pk)
+        return Response(
+            [
+                {
+                    "id": l.id,
+                    "lead_number": l.lead_number,
+                    "company_name": l.company_name,
+                    "category_name": l.category.name if l.category else "",
+                    "status": l.status,
+                    "source": l.source,
+                    "assigned_to_name": l.assigned_to.name if l.assigned_to else "",
+                    "created_at": l.created_at,
+                }
+                for l in qs[:25]
+            ]
         )
 
     @action(detail=True, methods=["post"])
@@ -605,6 +627,10 @@ class LeadViewSet(viewsets.ModelViewSet):
                     next_follow_up__date__lte=today,
                     status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
                 ).count(),
+                "followups_overdue": qs.filter(
+                    next_follow_up__date__lt=today,
+                    status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
+                ).count(),
                 "converted": converted,
                 "lost": count_status(Lead.Status.LOST),
                 "today": qs.filter(created_at__date=today).count(),
@@ -621,6 +647,69 @@ class LeadViewSet(viewsets.ModelViewSet):
                 "funnel": [{"status": v, "label": l, "name": l, "count": qs.filter(status=v).count()} for v, l in Lead.Status.choices],
             }
         )
+
+    @action(detail=False, methods=["get"])
+    def duplicate_check(self, request):
+        mobile = valid_mobile(request.query_params.get("mobile"))
+        email = (request.query_params.get("email") or "").strip().lower()
+        exclude = request.query_params.get("exclude")
+        qs = scoped_leads(request.user)
+        if exclude:
+            qs = qs.exclude(pk=exclude)
+        matches = Lead.objects.none()
+        if mobile:
+            matches = qs.filter(Q(mobile=mobile) | Q(whatsapp=mobile) | Q(alternate_mobile=mobile))
+        if email:
+            matches = matches | qs.filter(email__iexact=email) if mobile else qs.filter(email__iexact=email)
+        rows = list(matches.distinct()[:8])
+        return Response(
+            {
+                "count": len(rows),
+                "duplicates": [
+                    {
+                        "id": l.id,
+                        "lead_number": l.lead_number,
+                        "company_name": l.company_name,
+                        "mobile": l.mobile,
+                        "email": l.email,
+                        "city": l.city,
+                        "category_name": l.category.name if l.category else "",
+                        "category_slug": l.category.slug if l.category else "",
+                        "status": l.status,
+                        "assigned_to_name": l.assigned_to.name if l.assigned_to else "",
+                    }
+                    for l in rows
+                ],
+            }
+        )
+
+    @action(detail=False, methods=["post"])
+    def bulk_status(self, request):
+        if not (request.user.is_admin or request.user.is_manager):
+            raise PermissionDenied("Only admin or manager can bulk-update status.")
+        ids = request.data.get("lead_ids") or []
+        new_status = request.data.get("status")
+        valid = {v for v, _ in Lead.Status.choices}
+        if new_status not in valid:
+            raise ValidationError("Invalid status.")
+        if new_status == Lead.Status.LOST and not request.data.get("lost_reason"):
+            raise ValidationError("Lost reason is required.")
+        qs = self.get_queryset().filter(id__in=ids).exclude(status=Lead.Status.WON)
+        count = 0
+        for lead in qs:
+            old = lead.status
+            if old == new_status:
+                continue
+            lead.status = new_status
+            if new_status == Lead.Status.LOST:
+                lead.lost_reason = request.data.get("lost_reason") or lead.lost_reason
+            lead.save(update_fields=["status", "lost_reason"] if new_status == Lead.Status.LOST else ["status"])
+            LeadStatusHistory.objects.create(
+                lead=lead, previous_status=old, new_status=new_status, remarks="Bulk status update", changed_by=request.user
+            )
+            log_activity_row(lead, LeadActivity.Kind.STATUS, f"Status {old} → {new_status}", user=request.user)
+            count += 1
+        return Response({"updated": count})
 
     @action(detail=False, methods=["get"])
     def export(self, request):
@@ -711,6 +800,19 @@ class LeadViewSet(viewsets.ModelViewSet):
                 continue
             if not name:
                 failed.append({"row": i, "error": "Name required", "payload": payload})
+                continue
+            existing = Lead.objects.filter(mobile=mobile, is_deleted=False)
+            if category:
+                existing = existing.filter(category=category)
+            existing = existing.first()
+            if existing:
+                failed.append(
+                    {
+                        "row": i,
+                        "error": f"Duplicate mobile — already {existing.lead_number} ({existing.category.name if existing.category else 'no category'})",
+                        "payload": payload,
+                    }
+                )
                 continue
             contact = (payload.get("contact_person") or name).strip()
             lead = Lead(
