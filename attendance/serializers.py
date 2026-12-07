@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .services import gps_schema_ready
+from .services import attendance_process, gps_schema_ready
 from .models import (
     Attendance,
     AttendanceCorrection,
@@ -17,6 +17,7 @@ class AttendanceSerializer(serializers.ModelSerializer):
     user_role = serializers.CharField(source="user.role", read_only=True)
     marked_by_name = serializers.CharField(source="marked_by.name", read_only=True)
     office_name = serializers.CharField(source="office.name", read_only=True)
+    process = serializers.SerializerMethodField()
 
     class Meta:
         model = Attendance
@@ -39,12 +40,19 @@ class AttendanceSerializer(serializers.ModelSerializer):
             "missing_events",
             "office",
             "office_name",
+            "process",
             "marked_by",
             "marked_by_name",
             "created_at",
             "updated_at",
         )
         read_only_fields = ("id", "marked_by", "created_at", "updated_at")
+
+    def get_process(self, obj):
+        try:
+            return attendance_process(obj)
+        except Exception:
+            return None
 
     def get_fields(self):
         fields = super().get_fields()

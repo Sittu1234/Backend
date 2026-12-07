@@ -245,6 +245,94 @@ def refresh_day(user, day, settings=None):
     return rec
 
 
+def _fmt_hm(value):
+    if not value:
+        return None
+    if hasattr(value, "strftime"):
+        return value.strftime("%H:%M")
+    return str(value)[:5]
+
+
+def attendance_process(rec, settings=None):
+    """Full-day / half-day / timings / late / early-out for UI and reports."""
+    settings = settings or (AttendanceSettings.load() if rec is not None else None)
+    scheduled = None
+    if settings:
+        scheduled = {
+            "office_start": _fmt_hm(settings.morning_time),
+            "midday": _fmt_hm(settings.midday_time),
+            "office_close": _fmt_hm(settings.evening_time),
+            "grace_minutes": settings.grace_minutes,
+            "half_day_hours": float(settings.half_day_hours),
+        }
+    if rec is None:
+        return {
+            "day_type": "unmarked",
+            "label": "Not marked",
+            "status": "unmarked",
+            "check_in": None,
+            "midday": None,
+            "check_out": None,
+            "working_minutes": 0,
+            "working_label": "—",
+            "late_minutes": 0,
+            "early_checkout_minutes": 0,
+            "flags": [],
+            "scheduled": scheduled,
+        }
+    flags = []
+    if getattr(rec, "is_late", False) and rec.late_minutes:
+        flags.append({"code": "late", "label": f"Late {rec.late_minutes} min"})
+    if getattr(rec, "early_checkout_minutes", 0):
+        flags.append({"code": "early_checkout", "label": f"Early checkout {rec.early_checkout_minutes} min"})
+    missing = [m for m in (getattr(rec, "missing_events", "") or "").split(",") if m]
+    if rec.check_in and "midday" in missing:
+        flags.append({"code": "missing_midday", "label": "Midday pending"})
+    if rec.check_in and "check_out" in missing:
+        flags.append({"code": "missing_checkout", "label": "Checkout pending"})
+    hours = (rec.working_minutes or 0) / 60.0
+    status = rec.status
+    threshold = float(settings.half_day_hours) if settings else 4
+    if status in ("leave", "holiday", "weekly_off", "absent"):
+        day_type = status
+        label = {
+            "leave": "Leave",
+            "holiday": "Holiday",
+            "weekly_off": "Weekly off",
+            "absent": "Absent",
+        }[status]
+    elif status == "half_day" or (rec.check_in and rec.check_out and hours and hours < threshold):
+        day_type = "half_day"
+        label = "Half day"
+        if rec.is_late:
+            label = "Half day · Late"
+    elif rec.check_in and rec.check_out and hours >= threshold:
+        day_type = "full_day"
+        label = "Full day · Late" if rec.is_late else "Full day"
+    elif rec.check_in:
+        day_type = "in_progress"
+        label = "In progress"
+    else:
+        day_type = "unmarked"
+        label = "Not marked"
+    mins = rec.working_minutes or 0
+    working_label = f"{mins // 60}h {mins % 60:02d}m" if mins else "—"
+    return {
+        "day_type": day_type,
+        "label": label,
+        "status": status,
+        "check_in": _fmt_hm(rec.check_in),
+        "midday": _fmt_hm(getattr(rec, "midday_at", None)),
+        "check_out": _fmt_hm(rec.check_out),
+        "working_minutes": mins,
+        "working_label": working_label,
+        "late_minutes": rec.late_minutes or 0,
+        "early_checkout_minutes": rec.early_checkout_minutes or 0,
+        "flags": flags,
+        "scheduled": scheduled,
+    }
+
+
 @transaction.atomic
 def mark_attendance_event(request, event_type, latitude=None, longitude=None, accuracy=None, client_timestamp=None):
     user = request.user

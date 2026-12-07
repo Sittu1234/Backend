@@ -34,6 +34,7 @@ from .serializers import (
 )
 from .services import (
     apply_correction,
+    attendance_process,
     can_configure_attendance,
     can_review_attendance,
     gps_schema_ready,
@@ -266,7 +267,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     "date": day.isoformat(),
                     "id": rec.id if rec else None,
                     "check_in": rec.check_in.strftime("%H:%M:%S") if rec and rec.check_in else None,
-                    "midday_at": rec.midday_at.strftime("%H:%M:%S") if rec and rec.midday_at else None,
+                    "midday_at": rec.midday_at.strftime("%H:%M:%S") if rec and getattr(rec, "midday_at", None) else None,
                     "check_out": rec.check_out.strftime("%H:%M:%S") if rec and rec.check_out else None,
                     "morning_event": AttendanceEventSerializer(cin).data if cin else None,
                     "midday_event": AttendanceEventSerializer(mid).data if mid else None,
@@ -277,6 +278,8 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     "missing_events": rec.missing_events if rec else "check_in,midday,check_out",
                     "gps_status": gps_status,
                     "status": status,
+                    "process": attendance_process(rec) if rec else attendance_process(None),
+                    "early_checkout_minutes": rec.early_checkout_minutes if rec else 0,
                     "notes": rec.notes if rec else "",
                     "marked_by_name": rec.marked_by.name if rec and rec.marked_by else "",
                     "office_name": rec.office.name if rec and rec.office else "",
@@ -293,13 +296,23 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             "late": 0,
             "missing": 0,
             "outside": 0,
+            "full_day": 0,
+            "in_progress": 0,
+            "early": 0,
             "total": len(rows),
         }
         for row in rows:
             key = row["status"] if row["status"] in counts else "unmarked"
             counts[key] += 1
+            day_type = (row.get("process") or {}).get("day_type")
+            if day_type == "full_day":
+                counts["full_day"] += 1
+            if day_type == "in_progress":
+                counts["in_progress"] += 1
             if row.get("is_late"):
                 counts["late"] += 1
+            if row.get("early_checkout_minutes"):
+                counts["early"] += 1
             if row.get("missing_events"):
                 counts["missing"] += 1
             for evk in ("morning_event", "midday_event", "evening_event"):
