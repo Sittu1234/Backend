@@ -6,7 +6,7 @@ from django.db import DatabaseError
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import viewsets
-from rest_framework.decorators import action
+from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
@@ -688,3 +688,66 @@ class AttendanceCorrectionViewSet(viewsets.ModelViewSet):
         apply_correction(item, request.user, approve, request.data.get("remarks") or "")
         item.refresh_from_db()
         return Response(AttendanceCorrectionSerializer(item).data)
+
+
+def _as_time_str(value):
+    raw = str(value or "").strip()
+    if len(raw) >= 8 and raw[2] == ":":
+        return raw[:8]
+    if len(raw) >= 5:
+        return raw[:5] + ":00"
+    return raw
+
+
+@api_view(["GET", "PUT", "PATCH"])
+@permission_classes([IsAuthenticated])
+def attendance_rules(request):
+    """Stable settings URL that does not clash with /attendance/<pk>/."""
+    defaults = {
+        "morning_time": "09:00:00",
+        "midday_time": "13:00:00",
+        "evening_time": "17:00:00",
+        "grace_minutes": 15,
+        "early_checkout_grace_minutes": 15,
+        "half_day_hours": "4.00",
+        "require_gps": False,
+        "max_accuracy_m": 100,
+        "allow_correction_requests": True,
+        "morning_open": "06:00:00",
+        "morning_close": "23:59:00",
+        "midday_open": "11:00:00",
+        "midday_close": "16:00:00",
+        "evening_open": "16:00:00",
+        "evening_close": "23:59:00",
+        "geocoding_provider": "auto",
+    }
+    try:
+        obj = AttendanceSettings.load()
+    except Exception:
+        return Response(defaults if request.method == "GET" else {**defaults, **dict(request.data)})
+
+    if request.method == "GET":
+        return Response(AttendanceSettingsSerializer(obj).data)
+
+    if not can_configure_attendance(request.user):
+        raise PermissionDenied("Only Admin or HR can change attendance settings.")
+
+    data = dict(request.data)
+    for key in (
+        "morning_time",
+        "midday_time",
+        "evening_time",
+        "morning_open",
+        "morning_close",
+        "midday_open",
+        "midday_close",
+        "evening_open",
+        "evening_close",
+    ):
+        if key in data:
+            data[key] = _as_time_str(data[key])
+    ser = AttendanceSettingsSerializer(obj, data=data, partial=True)
+    if not ser.is_valid():
+        return Response(ser.errors, status=400)
+    ser.save()
+    return Response(ser.data)
