@@ -471,7 +471,34 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get", "put", "patch"], permission_classes=[IsAuthenticated])
     def settings(self, request):
-        obj = AttendanceSettings.load()
+        try:
+            obj = AttendanceSettings.load()
+        except Exception:
+            if request.method == "GET":
+                return Response(
+                    {
+                        "morning_time": "09:00:00",
+                        "midday_time": "13:00:00",
+                        "evening_time": "17:00:00",
+                        "grace_minutes": 15,
+                        "early_checkout_grace_minutes": 15,
+                        "half_day_hours": "4.00",
+                        "require_gps": True,
+                        "max_accuracy_m": 100,
+                        "allow_correction_requests": True,
+                        "morning_open": "06:00:00",
+                        "morning_close": "23:59:00",
+                        "midday_open": "11:00:00",
+                        "midday_close": "16:00:00",
+                        "evening_open": "16:00:00",
+                        "evening_close": "23:59:00",
+                        "geocoding_provider": "auto",
+                    }
+                )
+            return Response(
+                {"detail": "Attendance settings table is missing. Redeploy backend so migrate can run."},
+                status=400,
+            )
         if request.method == "GET":
             return Response(AttendanceSettingsSerializer(obj).data)
         if not can_configure_attendance(request.user):
