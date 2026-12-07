@@ -53,17 +53,43 @@ class LeadNoteSerializer(serializers.ModelSerializer):
 
 class LeadFollowUpSerializer(serializers.ModelSerializer):
     created_by_name = serializers.CharField(source="created_by.name", read_only=True)
+    assigned_to_name = serializers.CharField(source="assigned_to.name", read_only=True)
+    lead_number = serializers.CharField(source="lead.lead_number", read_only=True)
+    company_name = serializers.CharField(source="lead.company_name", read_only=True)
+    mobile = serializers.CharField(source="lead.mobile", read_only=True)
 
     class Meta:
         model = LeadFollowUp
-        fields = ("id", "due_at", "notes", "is_done", "created_by", "created_by_name", "created_at")
-        read_only_fields = ("id", "created_by", "created_at")
+        fields = (
+            "id",
+            "lead",
+            "lead_number",
+            "company_name",
+            "mobile",
+            "due_at",
+            "notes",
+            "outcome",
+            "next_due_at",
+            "assigned_to",
+            "assigned_to_name",
+            "is_done",
+            "completed_at",
+            "created_by",
+            "created_by_name",
+            "created_at",
+        )
+        read_only_fields = ("id", "created_by", "created_at", "completed_at")
 
 
 class LeadSerializer(serializers.ModelSerializer):
     assigned_to_name = serializers.CharField(source="assigned_to.name", read_only=True)
     created_by_name = serializers.CharField(source="created_by.name", read_only=True)
     converted_dealer_name = serializers.CharField(source="converted_dealer.customer_name", read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True)
+    category_slug = serializers.CharField(source="category.slug", read_only=True)
+    campaign_title = serializers.CharField(source="campaign.name", read_only=True)
+    department_name = serializers.CharField(source="assigned_department.name", read_only=True)
+    import_batch_number = serializers.CharField(source="import_batch.batch_number", read_only=True)
     call_notes = LeadNoteSerializer(many=True, read_only=True)
     followups = LeadFollowUpSerializer(many=True, read_only=True)
     followup_suggestion = serializers.SerializerMethodField()
@@ -75,7 +101,16 @@ class LeadSerializer(serializers.ModelSerializer):
     class Meta:
         model = Lead
         fields = "__all__"
-        read_only_fields = ("id", "lead_number", "priority_score", "created_by", "created_at", "updated_at")
+        read_only_fields = (
+            "id",
+            "lead_number",
+            "priority_score",
+            "created_by",
+            "created_at",
+            "updated_at",
+            "import_batch",
+            "is_deleted",
+        )
 
     def get_followup_suggestion(self, obj):
         return followup_suggestion(obj)

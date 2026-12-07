@@ -87,7 +87,18 @@ class LoginSerializer(serializers.Serializer):
             raise serializers.ValidationError({"email": "Email or Employee ID is required."})
         attrs["ident"] = ident
         role = (attrs.get("role") or "").strip().lower()
-        allowed = ("admin", "sales", "accountant", "hr", "manager", "technician", "dealer")
+        allowed = (
+            "admin",
+            "md",
+            "sales",
+            "accountant",
+            "hr",
+            "manager",
+            "technician",
+            "digital_marketing",
+            "counselling",
+            "dealer",
+        )
         if role and role not in allowed:
             raise serializers.ValidationError({"role": "Select a valid login role."})
         attrs["role"] = role

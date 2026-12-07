@@ -59,6 +59,40 @@ class Command(BaseCommand):
             acc.employee_id = "KT003"
         acc.save()
 
+        mkt, _ = User.objects.get_or_create(
+            email="uma.s@example.org",
+            defaults={
+                "name": "Amit Digital",
+                "role": User.Role.DIGITAL_MARKETING,
+                "mobile": "9876500010",
+                "employee_id": "KT010",
+            },
+        )
+        mkt.set_password("Marketing@123")
+        mkt.role = User.Role.DIGITAL_MARKETING
+        if not mkt.employee_id:
+            mkt.employee_id = "KT010"
+        mkt.save()
+
+        counsel, _ = User.objects.get_or_create(
+            email="hannah.h@example.com",
+            defaults={
+                "name": "Sana Counsellor",
+                "role": User.Role.COUNSELLING,
+                "mobile": "9876500011",
+                "employee_id": "KT011",
+            },
+        )
+        counsel.set_password("Counsel@123")
+        counsel.role = User.Role.COUNSELLING
+        if not counsel.employee_id:
+            counsel.employee_id = "KT011"
+        counsel.save()
+
+        from enterprise.crm_schema import seed_crm
+
+        seed_crm()
+
         settings = CompanySettings.get_solo()
         settings.company_name = "Kalpna Traders"
         settings.tagline = "TRUST • QUALITY • GROWTH"
@@ -285,3 +319,5 @@ class Command(BaseCommand):
         self.stdout.write("Sales:      KT002 / marco.r@example.org / Sales@123")
         self.stdout.write("Sales 2:    KT004 / ursula.b@example.com / Sales@123")
         self.stdout.write("Accountant: KT003 / iris.p@example.org / Accounts@123")
+        self.stdout.write("Marketing:  KT010 / uma.s@example.org / Marketing@123")
+        self.stdout.write("Counsel:    KT011 / hannah.h@example.com / Counsel@123")

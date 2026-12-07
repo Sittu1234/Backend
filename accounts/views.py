@@ -53,11 +53,14 @@ def login_view(request):
         if actual != wanted:
             labels = {
                 "admin": "Admin",
+                "md": "MD",
                 "sales": "Sales",
                 "accountant": "Accountant",
                 "hr": "HR",
-                "manager": "Manager",
+                "manager": "Sales Manager",
                 "technician": "Technician",
+                "digital_marketing": "Digital Marketing",
+                "counselling": "Counselling",
                 "dealer": "Dealer Portal",
             }
             return Response(
@@ -282,7 +285,10 @@ class UserViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"], permission_classes=[IsAuthenticated])
     def sales_team(self, request):
-        qs = User.objects.filter(role=User.Role.SALES, is_active=True)
+        qs = User.objects.filter(
+            role__in=[User.Role.SALES, User.Role.COUNSELLING, User.Role.MANAGER],
+            is_active=True,
+        )
         return Response(UserSerializer(qs, many=True).data)
 
     @action(detail=True, methods=["post"])

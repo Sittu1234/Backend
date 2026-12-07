@@ -1,0 +1,1062 @@
+import csv
+import io
+import re
+from datetime import timedelta
+
+from django.db import transaction
+from django.db.models import Count, Q
+from django.http import HttpResponse
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from openpyxl import Workbook, load_workbook
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from accounts.models import User
+from accounts.permissions import CanManageLeads, IsAdmin, IsInternalUser
+from activity.utils import log_activity
+from customers.models import Customer
+
+from .crm_schema import COMMON_LEAD_FIELDS, seed_crm
+from .models import (
+    BusinessCategory,
+    Campaign,
+    CounsellingAdmission,
+    Department,
+    Lead,
+    LeadActivity,
+    LeadAssignment,
+    LeadAssignmentRule,
+    LeadConversion,
+    LeadCustomField,
+    LeadFollowUp,
+    LeadImportBatch,
+    LeadImportRow,
+    LeadNote,
+    LeadSource,
+    LeadStatusHistory,
+)
+from .notify import notify
+from .serializers import LeadFollowUpSerializer, LeadNoteSerializer, LeadSerializer
+from .services import score_lead
+from rest_framework import serializers
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+CORE_KEYS = {f["key"] for f in COMMON_LEAD_FIELDS} | {
+    "source",
+    "campaign_name",
+    "status",
+    "assigned_to",
+    "assigned_department",
+    "category",
+}
+
+
+def digits(value):
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def valid_mobile(value):
+    d = digits(value)
+    return d[-10:] if len(d) >= 10 else ""
+
+
+def log_activity_row(lead, kind, title, body="", user=None):
+    LeadActivity.objects.create(lead=lead, kind=kind, title=title, body=body, created_by=user)
+
+
+def apply_assignment_rules(lead):
+    if lead.assigned_to_id:
+        return
+    rules = LeadAssignmentRule.objects.filter(is_active=True).select_related("assigned_to", "department")
+    for rule in rules:
+        if rule.category_id and rule.category_id != lead.category_id:
+            continue
+        if rule.source and rule.source != lead.source:
+            continue
+        if rule.city and rule.city.lower() != (lead.city or "").lower():
+            continue
+        lead.assigned_to = rule.assigned_to
+        lead.assigned_department = rule.department or lead.assigned_department
+        lead.save(update_fields=["assigned_to", "assigned_department"])
+        return
+
+
+def scoped_leads(user):
+    qs = Lead.objects.filter(is_deleted=False).select_related(
+        "assigned_to",
+        "created_by",
+        "converted_dealer",
+        "category",
+        "campaign",
+        "assigned_department",
+        "import_batch",
+    )
+    if user.can_view_all_leads:
+        return qs
+    if user.is_digital_marketing:
+        return qs.filter(created_by=user)
+    if user.is_counselling:
+        return qs.filter(Q(category__slug="counselling") & (Q(assigned_to=user) | Q(created_by=user)))
+    if user.is_sales:
+        return qs.filter(Q(assigned_to=user) | Q(created_by=user))
+    return qs.none()
+
+
+def category_schema(category):
+    schema = list(category.field_schema or []) if category else []
+    extras = []
+    if category:
+        for f in category.custom_fields.filter(is_active=True):
+            extras.append(
+                {
+                    "key": f.key,
+                    "label": f.label,
+                    "type": f.field_type,
+                    "options": f.options or [],
+                    "required": f.is_required,
+                    "custom": True,
+                }
+            )
+    return schema + extras
+
+
+class BusinessCategorySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BusinessCategory
+        fields = "__all__"
+
+
+class LeadCustomFieldSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LeadCustomField
+        fields = "__all__"
+
+
+class LeadSourceSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LeadSource
+        fields = "__all__"
+
+
+class CampaignSerializer(serializers.ModelSerializer):
+    category_name = serializers.CharField(source="category.name", read_only=True)
+    marketing_employee_name = serializers.CharField(source="marketing_employee.name", read_only=True)
+    stats = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Campaign
+        fields = "__all__"
+        read_only_fields = ("id", "campaign_number", "created_at", "updated_at")
+
+    def get_stats(self, obj):
+        qs = obj.leads.filter(is_deleted=False)
+        total = qs.count()
+        converted = qs.filter(status=Lead.Status.WON).count()
+        return {
+            "total_leads": total,
+            "contacted": qs.filter(status=Lead.Status.CONTACTED).count(),
+            "interested": qs.filter(status=Lead.Status.INTERESTED).count(),
+            "converted": converted,
+            "lost": qs.filter(status=Lead.Status.LOST).count(),
+            "conversion_pct": round((converted / total) * 100, 1) if total else 0,
+        }
+
+
+class LeadAssignmentSerializer(serializers.ModelSerializer):
+    assigned_to_name = serializers.CharField(source="assigned_to.name", read_only=True)
+    previous_user_name = serializers.CharField(source="previous_user.name", read_only=True)
+    assigned_by_name = serializers.CharField(source="assigned_by.name", read_only=True)
+    lead_number = serializers.CharField(source="lead.lead_number", read_only=True)
+
+    class Meta:
+        model = LeadAssignment
+        fields = "__all__"
+        read_only_fields = ("id", "assigned_by", "created_at", "updated_at")
+
+
+class LeadActivitySerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(source="created_by.name", read_only=True)
+
+    class Meta:
+        model = LeadActivity
+        fields = "__all__"
+
+
+class LeadImportBatchSerializer(serializers.ModelSerializer):
+    uploaded_by_name = serializers.CharField(source="uploaded_by.name", read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True)
+
+    class Meta:
+        model = LeadImportBatch
+        fields = "__all__"
+
+
+class LeadImportRowSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LeadImportRow
+        fields = "__all__"
+
+
+class LeadAssignmentRuleSerializer(serializers.ModelSerializer):
+    assigned_to_name = serializers.CharField(source="assigned_to.name", read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True)
+    department_name = serializers.CharField(source="department.name", read_only=True)
+
+    class Meta:
+        model = LeadAssignmentRule
+        fields = "__all__"
+
+
+class DepartmentTeamSerializer(serializers.ModelSerializer):
+    category_name = serializers.CharField(source="category.name", read_only=True)
+
+    class Meta:
+        model = Department
+        fields = ("id", "name", "code", "description", "category", "category_name", "is_active")
+
+
+def _excel(filename, headers, rows):
+    wb = Workbook()
+    ws = wb.active
+    ws.append(headers)
+    for row in rows:
+        ws.append(list(row))
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    res = HttpResponse(
+        buf.getvalue(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    res["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return res
+
+
+class BusinessCategoryViewSet(viewsets.ModelViewSet):
+    serializer_class = BusinessCategorySerializer
+    permission_classes = [IsInternalUser]
+    pagination_class = None
+    search_fields = ["name", "slug"]
+    filterset_fields = ["is_active"]
+
+    def get_queryset(self):
+        return BusinessCategory.objects.all()
+
+    def get_permissions(self):
+        if self.action in ("create", "update", "partial_update", "destroy"):
+            return [IsAdmin()]
+        return super().get_permissions()
+
+    def list(self, request, *args, **kwargs):
+        seed_crm()
+        return super().list(request, *args, **kwargs)
+
+
+class LeadSourceViewSet(viewsets.ModelViewSet):
+    serializer_class = LeadSourceSerializer
+    permission_classes = [IsInternalUser]
+    pagination_class = None
+    queryset = LeadSource.objects.all()
+
+    def get_permissions(self):
+        if self.request.method not in ("GET", "HEAD", "OPTIONS"):
+            return [IsAdmin()]
+        return super().get_permissions()
+
+    def list(self, request, *args, **kwargs):
+        seed_crm()
+        return super().list(request, *args, **kwargs)
+
+
+class LeadCustomFieldViewSet(viewsets.ModelViewSet):
+    serializer_class = LeadCustomFieldSerializer
+    permission_classes = [IsAdmin]
+    queryset = LeadCustomField.objects.select_related("category")
+    filterset_fields = ["category", "is_active"]
+    pagination_class = None
+
+
+class CampaignViewSet(viewsets.ModelViewSet):
+    serializer_class = CampaignSerializer
+    permission_classes = [CanManageLeads]
+    search_fields = ["name", "campaign_number", "platform"]
+    filterset_fields = ["category", "platform", "status", "marketing_employee"]
+
+    def get_queryset(self):
+        qs = Campaign.objects.select_related("category", "marketing_employee")
+        user = self.request.user
+        if user.is_digital_marketing:
+            return qs.filter(marketing_employee=user)
+        return qs
+
+
+class LeadAssignmentRuleViewSet(viewsets.ModelViewSet):
+    serializer_class = LeadAssignmentRuleSerializer
+    permission_classes = [IsAdmin]
+    queryset = LeadAssignmentRule.objects.select_related("category", "assigned_to", "department")
+    pagination_class = None
+
+
+class LeadViewSet(viewsets.ModelViewSet):
+    serializer_class = LeadSerializer
+    permission_classes = [CanManageLeads]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
+    search_fields = ["lead_number", "company_name", "contact_person", "mobile", "email", "city", "whatsapp"]
+    filterset_fields = ["status", "source", "assigned_to", "state", "city", "category", "campaign", "heat", "created_by"]
+    ordering_fields = ["created_at", "priority_score", "next_follow_up", "company_name"]
+
+    def get_queryset(self):
+        qs = scoped_leads(self.request.user)
+        slug = self.request.query_params.get("category_slug")
+        if slug:
+            qs = qs.filter(category__slug=slug)
+        date_from = self.request.query_params.get("date_from")
+        date_to = self.request.query_params.get("date_to")
+        if date_from:
+            qs = qs.filter(created_at__date__gte=date_from)
+        if date_to:
+            qs = qs.filter(created_at__date__lte=date_to)
+        unassigned = self.request.query_params.get("unassigned")
+        if unassigned in ("1", "true"):
+            qs = qs.filter(assigned_to__isnull=True)
+        return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        extra = {"created_by": user}
+        if user.is_sales and not serializer.validated_data.get("assigned_to"):
+            extra["assigned_to"] = user
+        if user.is_digital_marketing:
+            extra.setdefault("assigned_to", None)
+        lead = serializer.save(**extra)
+        apply_assignment_rules(lead)
+        lead.priority_score = score_lead(lead)
+        lead.save(update_fields=["priority_score"])
+        log_activity(user, "create", "Lead", lead.id, f"Created {lead.lead_number}")
+        log_activity_row(lead, LeadActivity.Kind.CREATED, "Lead created", user=user)
+        if lead.assigned_to:
+            notify(lead.assigned_to, "lead", f"New lead {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
+            log_activity_row(lead, LeadActivity.Kind.ASSIGNED, f"Assigned to {lead.assigned_to.name}", user=user)
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        previous = serializer.instance
+        if user.is_digital_marketing and previous.created_by_id != user.id:
+            raise PermissionDenied("You can only edit your own uploaded leads.")
+        if previous.status == Lead.Status.WON and user.is_digital_marketing:
+            raise PermissionDenied("Converted records cannot be modified.")
+        old_status = previous.status
+        old_assignee = previous.assigned_to_id
+        new_status = serializer.validated_data.get("status", old_status)
+        if new_status == Lead.Status.LOST and not (serializer.validated_data.get("lost_reason") or previous.lost_reason):
+            raise ValidationError({"lost_reason": "Lost reason is required."})
+        lead = serializer.save()
+        if old_status != lead.status:
+            LeadStatusHistory.objects.create(
+                lead=lead, previous_status=old_status, new_status=lead.status, remarks=lead.lost_reason, changed_by=user
+            )
+            log_activity_row(lead, LeadActivity.Kind.STATUS, f"Status {old_status} → {lead.status}", user=user)
+        if old_assignee != lead.assigned_to_id:
+            LeadAssignment.objects.create(
+                lead=lead,
+                previous_user_id=old_assignee,
+                assigned_to=lead.assigned_to,
+                department=lead.assigned_department,
+                assigned_by=user,
+            )
+            if lead.assigned_to:
+                notify(lead.assigned_to, "assign", f"Lead reassigned {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
+            log_activity_row(lead, LeadActivity.Kind.ASSIGNED, "Lead assigned", user=user)
+        lead.priority_score = score_lead(lead)
+        lead.save(update_fields=["priority_score"])
+        log_activity(user, "update", "Lead", lead.id, f"Updated {lead.lead_number}")
+
+    def destroy(self, request, *args, **kwargs):
+        if not request.user.is_admin:
+            raise PermissionDenied("Only admin can delete leads.")
+        lead = self.get_object()
+        if lead.status == Lead.Status.WON:
+            raise ValidationError("Converted leads cannot be deleted.")
+        lead.is_deleted = True
+        lead.save(update_fields=["is_deleted"])
+        return Response({"detail": "Lead removed."})
+
+    @action(detail=True, methods=["post"])
+    def notes(self, request, pk=None):
+        lead = self.get_object()
+        ser = LeadNoteSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        ser.save(lead=lead, author=request.user)
+        log_activity_row(lead, LeadActivity.Kind.NOTE, "Remark added", ser.validated_data.get("body", ""), request.user)
+        return Response(LeadSerializer(lead).data)
+
+    @action(detail=True, methods=["post"])
+    def followups(self, request, pk=None):
+        lead = self.get_object()
+        ser = LeadFollowUpSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        fu = ser.save(lead=lead, created_by=request.user, assigned_to=ser.validated_data.get("assigned_to") or lead.assigned_to)
+        lead.next_follow_up = fu.due_at
+        if lead.status == Lead.Status.NEW:
+            lead.status = Lead.Status.FOLLOW_UP
+        lead.priority_score = score_lead(lead)
+        lead.save(update_fields=["next_follow_up", "status", "priority_score"])
+        log_activity_row(lead, LeadActivity.Kind.FOLLOWUP, f"Follow-up {fu.due_at}", user=request.user)
+        if lead.assigned_to:
+            notify(lead.assigned_to, "follow_up", f"Follow-up {lead.lead_number}", str(fu.due_at), link="/crm/followups")
+        return Response(LeadSerializer(lead).data)
+
+    @action(detail=True, methods=["get"])
+    def timeline(self, request, pk=None):
+        lead = self.get_object()
+        history = LeadStatusHistory.objects.filter(lead=lead).select_related("changed_by")
+        return Response(
+            {
+                "activities": LeadActivitySerializer(lead.activities.select_related("created_by"), many=True).data,
+                "status_history": [
+                    {
+                        "id": h.id,
+                        "previous_status": h.previous_status,
+                        "new_status": h.new_status,
+                        "remarks": h.remarks,
+                        "changed_by_name": h.changed_by.name if h.changed_by else "",
+                        "created_at": h.created_at,
+                    }
+                    for h in history
+                ],
+            }
+        )
+
+    @action(detail=True, methods=["post"])
+    def convert_dealer(self, request, pk=None):
+        lead = self.get_object()
+        if lead.converted_dealer_id:
+            raise ValidationError("Lead already converted.")
+        existing = Customer.objects.filter(party_type=Customer.PartyType.DEALER, mobile=lead.mobile).first()
+        if existing:
+            raise ValidationError(f"Dealer already exists for this mobile (#{existing.id}).")
+        dealer = Customer.objects.create(
+            customer_name=lead.contact_person,
+            company_name=lead.company_name,
+            party_type=Customer.PartyType.DEALER,
+            mobile=lead.mobile,
+            alternate_number=lead.alternate_mobile,
+            email=lead.email,
+            state=lead.state or "Uttar Pradesh",
+            city=lead.city or "-",
+            pincode=lead.pincode or request.data.get("pincode") or "000000",
+            billing_address=lead.address or request.data.get("billing_address") or f"{lead.city}, {lead.state}",
+            contact_person=lead.contact_person,
+            assigned_to=lead.assigned_to,
+            created_by=request.user,
+            notes=f"Converted from {lead.lead_number}",
+        )
+        lead.converted_dealer = dealer
+        lead.status = Lead.Status.WON
+        lead.priority_score = score_lead(lead)
+        lead.save(update_fields=["converted_dealer", "status", "priority_score"])
+        LeadConversion.objects.create(lead=lead, kind=LeadConversion.Kind.DEALER, dealer=dealer, converted_by=request.user)
+        log_activity_row(lead, LeadActivity.Kind.CONVERTED, f"Converted to dealer #{dealer.id}", user=request.user)
+        notify(lead.assigned_to or request.user, "convert", f"Lead converted {lead.lead_number}", dealer.company_name, link=f"/dealers/{dealer.id}")
+        log_activity(request.user, "convert", "Lead", lead.id, f"{lead.lead_number} → dealer {dealer.id}")
+        return Response({"lead": LeadSerializer(lead).data, "dealer_id": dealer.id})
+
+    @action(detail=True, methods=["post"])
+    def convert_counselling(self, request, pk=None):
+        lead = self.get_object()
+        if hasattr(lead, "admission"):
+            raise ValidationError("Counselling lead already converted.")
+        data = lead.category_data or {}
+        student_name = data.get("student_name") or lead.contact_person
+        mobile = valid_mobile(data.get("student_mobile") or lead.mobile)
+        dup = CounsellingAdmission.objects.filter(student_mobile=mobile).exclude(student_mobile="").first()
+        if dup:
+            raise ValidationError(f"Student already exists from {dup.lead.lead_number}.")
+        admission = CounsellingAdmission.objects.create(
+            lead=lead,
+            student_name=student_name,
+            parent_name=data.get("parent_name") or "",
+            student_mobile=mobile,
+            parent_mobile=valid_mobile(data.get("parent_mobile")),
+            email=data.get("student_email") or lead.email,
+            course=data.get("interested_course") or lead.product_interest,
+            institute=data.get("education_institute") or "",
+            session=data.get("academic_session") or "",
+            city=data.get("student_city") or lead.city,
+            state=data.get("student_state") or lead.state,
+            created_by=request.user,
+        )
+        lead.status = Lead.Status.WON
+        lead.save(update_fields=["status"])
+        LeadConversion.objects.create(
+            lead=lead,
+            kind=LeadConversion.Kind.COUNSELLING,
+            student_name=student_name,
+            course=admission.course,
+            institute=admission.institute,
+            converted_by=request.user,
+        )
+        log_activity_row(lead, LeadActivity.Kind.CONVERTED, "Converted to counselling admission", user=request.user)
+        return Response({"lead": LeadSerializer(lead).data, "admission_id": admission.id})
+
+    @action(detail=False, methods=["get"])
+    def pipeline(self, request):
+        qs = self.filter_queryset(self.get_queryset())
+        data = [{"status": v, "label": l, "count": qs.filter(status=v).count()} for v, l in Lead.Status.choices]
+        due = qs.filter(
+            next_follow_up__date__lte=timezone.localdate(),
+            status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
+        )
+        return Response({"pipeline": data, "followups_due": due.count(), "hot": qs.filter(heat="hot").count()})
+
+    @action(detail=False, methods=["get"])
+    def dashboard(self, request):
+        qs = self.filter_queryset(self.get_queryset())
+        today = timezone.localdate()
+        week = today - timedelta(days=7)
+        month = today.replace(day=1)
+
+        def count_status(*st):
+            return qs.filter(status__in=st).count() if st else qs.count()
+
+        by_category = list(qs.values("category__name", "category__slug").annotate(count=Count("id")).order_by("-count"))
+        by_source = list(qs.values("source").annotate(count=Count("id")).order_by("-count"))
+        by_campaign = list(
+            qs.exclude(campaign_name="").values("campaign_name").annotate(count=Count("id")).order_by("-count")[:12]
+        )
+        sales_perf = list(
+            qs.exclude(assigned_to=None)
+            .values("assigned_to__id", "assigned_to__name")
+            .annotate(total=Count("id"), converted=Count("id", filter=Q(status=Lead.Status.WON)))
+            .order_by("-total")[:12]
+        )
+        mkt_perf = list(
+            qs.filter(created_by__role=User.Role.DIGITAL_MARKETING)
+            .values("created_by__id", "created_by__name")
+            .annotate(total=Count("id"), converted=Count("id", filter=Q(status=Lead.Status.WON)))
+            .order_by("-total")[:12]
+        )
+        daily = []
+        for i in range(13, -1, -1):
+            d = today - timedelta(days=i)
+            daily.append({"date": str(d), "count": qs.filter(created_at__date=d).count()})
+        monthly = []
+        y, m = today.year, today.month
+        for i in range(11, -1, -1):
+            mm = m - i
+            yy = y
+            while mm <= 0:
+                mm += 12
+                yy -= 1
+            monthly.append(
+                {
+                    "month": f"{yy}-{mm:02d}",
+                    "count": qs.filter(created_at__year=yy, created_at__month=mm).count(),
+                }
+            )
+        total = qs.count()
+        converted = count_status(Lead.Status.WON)
+        return Response(
+            {
+                "total": total,
+                "new": count_status(Lead.Status.NEW),
+                "contacted": count_status(Lead.Status.CONTACTED),
+                "interested": count_status(Lead.Status.INTERESTED),
+                "hot": qs.filter(heat="hot").count(),
+                "followups_due": qs.filter(
+                    next_follow_up__date__lte=today,
+                    status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
+                ).count(),
+                "converted": converted,
+                "lost": count_status(Lead.Status.LOST),
+                "today": qs.filter(created_at__date=today).count(),
+                "week": qs.filter(created_at__date__gte=week).count(),
+                "month": qs.filter(created_at__date__gte=month).count(),
+                "conversion_rate": round((converted / total) * 100, 1) if total else 0,
+                "by_category": by_category,
+                "by_source": by_source,
+                "by_campaign": by_campaign,
+                "sales_performance": sales_perf,
+                "marketing_performance": mkt_perf,
+                "daily": daily,
+                "monthly": monthly,
+                "funnel": [{"status": v, "label": l, "name": l, "count": qs.filter(status=v).count()} for v, l in Lead.Status.choices],
+            }
+        )
+
+    @action(detail=False, methods=["get"])
+    def export(self, request):
+        qs = self.filter_queryset(self.get_queryset())
+        return _excel(
+            "leads.xlsx",
+            ["Lead", "Category", "Company", "Contact", "Mobile", "Source", "Campaign", "Status", "Priority", "Assigned", "Created"],
+            [
+                (
+                    l.lead_number,
+                    l.category.name if l.category else "",
+                    l.company_name,
+                    l.contact_person,
+                    l.mobile,
+                    l.source,
+                    l.campaign_name,
+                    l.status,
+                    l.heat,
+                    l.assigned_to.name if l.assigned_to else "",
+                    l.created_at.strftime("%Y-%m-%d %H:%M") if l.created_at else "",
+                )
+                for l in qs[:5000]
+            ],
+        )
+
+    @action(detail=False, methods=["get"])
+    def schema(self, request):
+        seed_crm()
+        slug = request.query_params.get("category")
+        cat = BusinessCategory.objects.filter(slug=slug).first() if slug else None
+        return Response(
+            {
+                "common": COMMON_LEAD_FIELDS,
+                "category": BusinessCategorySerializer(cat).data if cat else None,
+                "fields": category_schema(cat) if cat else [],
+                "sources": LeadSourceSerializer(LeadSource.objects.filter(is_active=True), many=True).data,
+                "statuses": [{"value": v, "label": l} for v, l in Lead.Status.choices],
+                "heats": [{"value": v, "label": l} for v, l in Lead.Heat.choices],
+            }
+        )
+
+    @action(detail=False, methods=["get"])
+    def import_template(self, request):
+        seed_crm()
+        slug = request.query_params.get("category") or "scooter"
+        cat = BusinessCategory.objects.filter(slug=slug).first()
+        headers = [f["label"] for f in COMMON_LEAD_FIELDS]
+        if cat:
+            headers += [f["label"] for f in category_schema(cat)]
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Leads"
+        ws.append(headers)
+        buf = io.BytesIO()
+        wb.save(buf)
+        buf.seek(0)
+        res = HttpResponse(buf.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        res["Content-Disposition"] = f'attachment; filename="{slug}-leads-template.xlsx"'
+        return res
+
+    @action(detail=False, methods=["post"])
+    def import_preview(self, request):
+        return self._import(request, confirm=False)
+
+    @action(detail=False, methods=["post"])
+    def import_confirm(self, request):
+        return self._import(request, confirm=True)
+
+    def _import(self, request, confirm):
+        user = request.user
+        if not (user.is_admin or user.is_digital_marketing or user.is_manager):
+            raise PermissionDenied("You cannot import leads.")
+        seed_crm()
+        if confirm and request.data.get("batch_id"):
+            return self._confirm_batch(request)
+
+        upload = request.FILES.get("file")
+        if not upload:
+            raise ValidationError("Upload an Excel or CSV file.")
+        name = upload.name.lower()
+        if not (name.endswith(".xlsx") or name.endswith(".csv")):
+            raise ValidationError("Only .xlsx and .csv files are supported.")
+        category_id = request.data.get("category")
+        source = request.data.get("source") or "other"
+        campaign_id = request.data.get("campaign") or None
+        campaign_name = request.data.get("campaign_name") or ""
+        mapping = request.data.get("column_map")
+        if isinstance(mapping, str):
+            import json
+
+            mapping = json.loads(mapping or "{}")
+        mapping = mapping or {}
+        category = BusinessCategory.objects.filter(pk=category_id).first() if category_id else None
+        campaign = Campaign.objects.filter(pk=campaign_id).first() if campaign_id else None
+        if campaign and not campaign_name:
+            campaign_name = campaign.name
+
+        rows_raw, headers = _read_tabular(upload, name)
+        schema = category_schema(category) if category else []
+        field_by_label = {f["label"].strip().lower(): f["key"] for f in COMMON_LEAD_FIELDS}
+        field_by_label.update({f["label"].strip().lower(): f["key"] for f in schema})
+        field_by_key = {f["key"]: f["key"] for f in COMMON_LEAD_FIELDS}
+        field_by_key.update({f["key"]: f["key"] for f in schema})
+
+        def map_col(header):
+            h = str(header or "").strip()
+            if h in mapping:
+                return mapping[h]
+            low = h.lower()
+            return field_by_label.get(low) or field_by_key.get(low.replace(" ", "_"))
+
+        batch = LeadImportBatch.objects.create(
+            category=category,
+            source=source,
+            campaign=campaign,
+            campaign_name=campaign_name,
+            uploaded_by=user,
+            file_name=upload.name,
+            column_map=mapping,
+            status=LeadImportBatch.Status.PREVIEW,
+            total_rows=len(rows_raw),
+        )
+        preview = []
+        for idx, raw in enumerate(rows_raw, start=2):
+            payload = {}
+            for header, value in zip(headers, raw):
+                key = map_col(header)
+                if key:
+                    payload[key] = "" if value is None else str(value).strip()
+            status, error = _validate_import_row(payload)
+            mobile = valid_mobile(payload.get("mobile"))
+            existing = None
+            if mobile:
+                existing = Lead.objects.filter(mobile=mobile, is_deleted=False).first()
+                if existing and status == "valid":
+                    status, error = "duplicate", f"Mobile already exists on {existing.lead_number}"
+            row = LeadImportRow.objects.create(
+                batch=batch,
+                row_number=idx,
+                status=status,
+                error=error,
+                payload=payload,
+                lead=existing,
+            )
+            preview.append(LeadImportRowSerializer(row).data)
+        batch.success_count = batch.rows.filter(status="valid").count()
+        batch.duplicate_count = batch.rows.filter(status="duplicate").count()
+        batch.failed_count = batch.rows.filter(status="failed").count()
+        batch.save()
+        return Response({"batch": LeadImportBatchSerializer(batch).data, "rows": preview[:200], "headers": headers})
+
+    def _confirm_batch(self, request):
+        user = request.user
+        batch = LeadImportBatch.objects.filter(pk=request.data.get("batch_id")).first()
+        if not batch:
+            raise ValidationError("Import batch not found.")
+        if batch.uploaded_by_id != user.id and not user.is_admin:
+            raise PermissionDenied("You cannot confirm this import.")
+        mode = request.data.get("duplicate_mode") or LeadImportBatch.DuplicateMode.SKIP
+        if mode in (LeadImportBatch.DuplicateMode.UPDATE, LeadImportBatch.DuplicateMode.CREATE_NEW) and not user.is_admin:
+            raise PermissionDenied("Only admin can update or import duplicates as new.")
+        assign_to = request.data.get("assigned_to")
+        assignee = User.objects.filter(pk=assign_to).first() if assign_to else None
+        batch.duplicate_mode = mode
+        batch.status = LeadImportBatch.Status.PROCESSING
+        batch.save(update_fields=["duplicate_mode", "status"])
+        success = dup = failed = 0
+        try:
+            with transaction.atomic():
+                for row in batch.rows.select_related("lead"):
+                    payload = row.payload or {}
+                    if row.status == "failed":
+                        failed += 1
+                        continue
+                    if row.status == "duplicate":
+                        if mode == LeadImportBatch.DuplicateMode.SKIP:
+                            row.status = LeadImportRow.Status.SKIPPED
+                            row.save(update_fields=["status"])
+                            dup += 1
+                            continue
+                        if mode == LeadImportBatch.DuplicateMode.UPDATE and row.lead:
+                            _apply_payload(row.lead, payload, batch)
+                            if assignee:
+                                row.lead.assigned_to = assignee
+                            row.lead.save()
+                            row.status = LeadImportRow.Status.UPDATED
+                            row.save(update_fields=["status"])
+                            dup += 1
+                            continue
+                    lead = Lead(
+                        created_by=user,
+                        category=batch.category,
+                        source=batch.source or payload.get("source") or "other",
+                        campaign=batch.campaign,
+                        campaign_name=batch.campaign_name or payload.get("campaign_name") or "",
+                        import_batch=batch,
+                        import_row_number=row.row_number,
+                        assigned_to=assignee,
+                    )
+                    _apply_payload(lead, payload, batch)
+                    lead.priority_score = score_lead(lead)
+                    lead.save()
+                    apply_assignment_rules(lead)
+                    log_activity_row(lead, LeadActivity.Kind.IMPORT, f"Imported from {batch.batch_number}", user=user)
+                    row.lead = lead
+                    row.status = LeadImportRow.Status.IMPORTED
+                    row.save(update_fields=["lead", "status"])
+                    success += 1
+            batch.success_count = success
+            batch.duplicate_count = dup
+            batch.failed_count = failed
+            batch.status = LeadImportBatch.Status.COMPLETED
+            batch.save()
+            notify(user, "import", "Bulk import completed", f"{batch.batch_number}: {success} imported", link="/crm/imports")
+            if failed:
+                notify(user, "import", "Import had failed rows", f"{failed} failed in {batch.batch_number}", link="/crm/imports")
+        except Exception as exc:
+            batch.status = LeadImportBatch.Status.FAILED
+            batch.error_message = str(exc)
+            batch.save(update_fields=["status", "error_message"])
+            notify(user, "import", "Import failed", str(exc), link="/crm/imports")
+            raise ValidationError(str(exc))
+        return Response({"batch": LeadImportBatchSerializer(batch).data})
+
+    @action(detail=False, methods=["post"])
+    def bulk_assign(self, request):
+        if not (request.user.is_admin or request.user.is_manager):
+            raise PermissionDenied("Only admin or sales manager can assign leads.")
+        ids = request.data.get("lead_ids") or []
+        assigned_to = User.objects.filter(pk=request.data.get("assigned_to")).first()
+        dept = Department.objects.filter(pk=request.data.get("department")).first() if request.data.get("department") else None
+        if not assigned_to:
+            raise ValidationError("Select a sales executive.")
+        qs = self.get_queryset().filter(id__in=ids)
+        count = 0
+        for lead in qs:
+            prev = lead.assigned_to
+            lead.assigned_to = assigned_to
+            if dept:
+                lead.assigned_department = dept
+            lead.save(update_fields=["assigned_to", "assigned_department"])
+            LeadAssignment.objects.create(
+                lead=lead, previous_user=prev, assigned_to=assigned_to, department=dept, assigned_by=request.user, remarks=request.data.get("remarks") or ""
+            )
+            notify(assigned_to, "assign", f"Lead assigned {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
+            count += 1
+        return Response({"assigned": count})
+
+    @action(detail=False, methods=["get"])
+    def reports(self, request):
+        qs = self.filter_queryset(self.get_queryset())
+        kind = request.query_params.get("kind") or "all"
+        fmt = request.query_params.get("format") or "json"
+        rows = qs.select_related("category", "assigned_to", "created_by", "campaign")
+        if kind == "converted":
+            rows = rows.filter(status=Lead.Status.WON)
+        elif kind == "lost":
+            rows = rows.filter(status=Lead.Status.LOST)
+        data = [
+            {
+                "lead_number": l.lead_number,
+                "category": l.category.name if l.category else "",
+                "company_name": l.company_name,
+                "contact_person": l.contact_person,
+                "mobile": l.mobile,
+                "source": l.source,
+                "campaign": l.campaign_name,
+                "status": l.status,
+                "heat": l.heat,
+                "assigned_to": l.assigned_to.name if l.assigned_to else "",
+                "uploaded_by": l.created_by.name if l.created_by else "",
+                "created_at": l.created_at,
+            }
+            for l in rows[:8000]
+        ]
+        if fmt in ("xlsx", "csv"):
+            headers = list(data[0].keys()) if data else ["lead_number"]
+            if fmt == "csv":
+                buf = io.StringIO()
+                w = csv.DictWriter(buf, fieldnames=headers)
+                w.writeheader()
+                for r in data:
+                    w.writerow(r)
+                res = HttpResponse(buf.getvalue(), content_type="text/csv")
+                res["Content-Disposition"] = 'attachment; filename="crm-report.csv"'
+                return res
+            return _excel("crm-report.xlsx", headers, [list(r.values()) for r in data])
+        return Response({"count": len(data), "results": data[:500]})
+
+
+class LeadImportBatchViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = LeadImportBatchSerializer
+    permission_classes = [CanManageLeads]
+    filterset_fields = ["status", "category", "uploaded_by"]
+
+    def get_queryset(self):
+        qs = LeadImportBatch.objects.select_related("uploaded_by", "category")
+        user = self.request.user
+        if user.is_digital_marketing:
+            return qs.filter(uploaded_by=user)
+        if not user.can_view_all_leads:
+            return qs.filter(uploaded_by=user)
+        return qs
+
+    @action(detail=True, methods=["get"])
+    def rows(self, request, pk=None):
+        batch = self.get_object()
+        status = request.query_params.get("status")
+        qs = batch.rows.all()
+        if status:
+            qs = qs.filter(status=status)
+        return Response(LeadImportRowSerializer(qs[:1000], many=True).data)
+
+    @action(detail=True, methods=["get"])
+    def failed(self, request, pk=None):
+        batch = self.get_object()
+        rows = batch.rows.filter(status__in=["failed", "duplicate", "skipped"])
+        headers = ["row_number", "status", "error"]
+        payload_keys = sorted({k for r in rows for k in (r.payload or {}).keys()})
+        headers += payload_keys
+        data = []
+        for r in rows:
+            line = [r.row_number, r.status, r.error] + [(r.payload or {}).get(k, "") for k in payload_keys]
+            data.append(line)
+        return _excel(f"{batch.batch_number}-failed.xlsx", headers, data)
+
+
+class FollowUpViewSet(viewsets.ModelViewSet):
+    serializer_class = LeadFollowUpSerializer
+    permission_classes = [CanManageLeads]
+    filterset_fields = ["is_done", "assigned_to"]
+
+    def get_queryset(self):
+        leads = scoped_leads(self.request.user)
+        qs = LeadFollowUp.objects.filter(lead__in=leads).select_related("lead", "assigned_to", "created_by")
+        bucket = self.request.query_params.get("bucket")
+        today = timezone.localdate()
+        if bucket == "today":
+            qs = qs.filter(is_done=False, due_at__date=today)
+        elif bucket == "upcoming":
+            qs = qs.filter(is_done=False, due_at__date__gt=today)
+        elif bucket == "overdue":
+            qs = qs.filter(is_done=False, due_at__date__lt=today)
+        elif bucket == "completed":
+            qs = qs.filter(is_done=True)
+        return qs
+
+    @action(detail=True, methods=["post"])
+    def complete(self, request, pk=None):
+        fu = self.get_object()
+        fu.is_done = True
+        fu.outcome = request.data.get("outcome") or fu.outcome
+        fu.completed_at = timezone.now()
+        next_due = request.data.get("next_due_at")
+        if next_due:
+            fu.next_due_at = parse_datetime(next_due) or fu.next_due_at
+            LeadFollowUp.objects.create(
+                lead=fu.lead,
+                due_at=fu.next_due_at,
+                notes=request.data.get("next_notes") or "",
+                assigned_to=fu.assigned_to,
+                created_by=request.user,
+            )
+            fu.lead.next_follow_up = fu.next_due_at
+            fu.lead.save(update_fields=["next_follow_up"])
+        fu.save()
+        return Response(LeadFollowUpSerializer(fu).data)
+
+
+class SalesTeamViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = DepartmentTeamSerializer
+    permission_classes = [IsInternalUser]
+    pagination_class = None
+    queryset = Department.objects.all()
+
+    @action(detail=False, methods=["get"])
+    def performance(self, request):
+        qs = scoped_leads(request.user)
+        slug = request.query_params.get("category_slug")
+        if slug:
+            qs = qs.filter(category__slug=slug)
+        users = (
+            qs.exclude(assigned_to=None)
+            .values("assigned_to__id", "assigned_to__name", "assigned_to__role")
+            .annotate(
+                total=Count("id"),
+                contacted=Count("id", filter=Q(status=Lead.Status.CONTACTED)),
+                interested=Count("id", filter=Q(status=Lead.Status.INTERESTED)),
+                converted=Count("id", filter=Q(status=Lead.Status.WON)),
+                lost=Count("id", filter=Q(status=Lead.Status.LOST)),
+            )
+        )
+        data = []
+        for row in users:
+            total = row["total"] or 0
+            converted = row["converted"] or 0
+            data.append(
+                {
+                    **row,
+                    "conversion_rate": round((converted / total) * 100, 1) if total else 0,
+                }
+            )
+        return Response(data)
+
+
+def _read_tabular(upload, name):
+    if name.endswith(".csv"):
+        text = upload.read().decode("utf-8-sig", errors="replace")
+        reader = csv.reader(io.StringIO(text))
+        rows = list(reader)
+        if not rows:
+            return [], []
+        return rows[1:], rows[0]
+    wb = load_workbook(upload, read_only=True, data_only=True)
+    ws = wb.active
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return [], []
+    headers = [str(h).strip() if h is not None else "" for h in rows[0]]
+    data = []
+    for row in rows[1:]:
+        if row is None or all(v is None or str(v).strip() == "" for v in row):
+            continue
+        data.append(list(row))
+    return data, headers
+
+
+def _validate_import_row(payload):
+    mobile = valid_mobile(payload.get("mobile"))
+    if not mobile:
+        return "failed", "Valid mobile number is required"
+    payload["mobile"] = mobile
+    if not (payload.get("company_name") or payload.get("contact_person") or payload.get("student_name")):
+        return "failed", "Company / customer / student name is required"
+    email = (payload.get("email") or payload.get("student_email") or "").strip()
+    if email and not EMAIL_RE.match(email):
+        return "failed", "Invalid email"
+    return "valid", ""
+
+
+def _apply_payload(lead, payload, batch):
+    lead.company_name = payload.get("company_name") or payload.get("business_name") or payload.get("student_name") or lead.company_name or "Lead"
+    lead.contact_person = payload.get("contact_person") or payload.get("student_name") or payload.get("parent_name") or lead.contact_person or lead.company_name
+    lead.mobile = valid_mobile(payload.get("mobile")) or lead.mobile
+    lead.alternate_mobile = valid_mobile(payload.get("alternate_mobile") or payload.get("parent_mobile")) or lead.alternate_mobile
+    lead.whatsapp = valid_mobile(payload.get("whatsapp")) or lead.whatsapp or lead.mobile
+    lead.email = payload.get("email") or payload.get("student_email") or lead.email or ""
+    lead.city = payload.get("city") or payload.get("student_city") or lead.city or ""
+    lead.state = payload.get("state") or payload.get("student_state") or lead.state or ""
+    lead.pincode = payload.get("pincode") or lead.pincode or ""
+    lead.address = payload.get("address") or lead.address or ""
+    lead.lead_type = payload.get("lead_type") or lead.lead_type or ""
+    lead.product_interest = payload.get("product_interest") or payload.get("scooter_model") or payload.get("interested_course") or lead.product_interest or ""
+    lead.quantity_required = payload.get("quantity_required") or payload.get("expected_quantity") or payload.get("required_quantity") or lead.quantity_required or ""
+    lead.expected_budget = payload.get("expected_budget") or payload.get("target_price") or lead.expected_budget or ""
+    heat = (payload.get("heat") or payload.get("lead_priority") or lead.heat or "warm").lower()
+    lead.heat = heat if heat in ("hot", "warm", "cold") else "warm"
+    lead.notes = payload.get("notes") or lead.notes or ""
+    extra = dict(lead.category_data or {})
+    for k, v in payload.items():
+        if k not in CORE_KEYS:
+            extra[k] = v
+    lead.category_data = extra
+    if batch.category_id:
+        lead.category = batch.category
+    if batch.source:
+        lead.source = batch.source
+    if batch.campaign_id:
+        lead.campaign = batch.campaign
+    if batch.campaign_name:
+        lead.campaign_name = batch.campaign_name

@@ -48,7 +48,20 @@ class CanManageLeads(BasePermission):
             return False
         if request.method in SAFE_METHODS:
             return True
-        return user.is_admin or user.is_sales or user.is_manager
+        action = getattr(view, "action", None)
+        if action in ("destroy",):
+            return user.is_admin
+        if action in ("convert_dealer", "convert_counselling"):
+            return user.is_admin or user.is_sales or user.is_manager or user.is_counselling
+        if action in ("import_confirm",) and request.data.get("duplicate_mode") in ("update", "create_new"):
+            return user.is_admin
+        return (
+            user.is_admin
+            or user.is_sales
+            or user.is_manager
+            or user.is_digital_marketing
+            or user.is_counselling
+        )
 
 
 class CanManageInventory(BasePermission):

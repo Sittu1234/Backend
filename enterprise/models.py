@@ -21,40 +21,75 @@ class Lead(TimeStamped):
         INDIAMART = "indiamart", "IndiaMART"
         FACEBOOK = "facebook", "Facebook"
         INSTAGRAM = "instagram", "Instagram"
+        GOOGLE_ADS = "google_ads", "Google Ads"
+        GOOGLE_SEARCH = "google_search", "Google Search"
         LINKEDIN = "linkedin", "LinkedIn"
         JUSTDIAL = "justdial", "Justdial"
+        TRADEINDIA = "tradeindia", "TradeIndia"
+        WHATSAPP = "whatsapp", "WhatsApp"
         REFERRAL = "referral", "Referral"
+        WALKIN = "walkin", "Walk-in"
         DIRECT = "direct", "Direct Call"
+        OTHER = "other", "Other"
 
     class Status(models.TextChoices):
         NEW = "new", "New"
         CONTACTED = "contacted", "Contacted"
-        FOLLOW_UP = "follow_up", "Follow Up"
         INTERESTED = "interested", "Interested"
+        FOLLOW_UP = "follow_up", "Follow-up"
         NEGOTIATION = "negotiation", "Negotiation"
-        WON = "won", "Won"
+        WON = "won", "Converted / Won"
         LOST = "lost", "Lost"
+
+    class Heat(models.TextChoices):
+        HOT = "hot", "Hot"
+        WARM = "warm", "Warm"
+        COLD = "cold", "Cold"
 
     lead_number = models.CharField(max_length=30, unique=True, editable=False)
     company_name = models.CharField(max_length=200)
     contact_person = models.CharField(max_length=150)
     mobile = models.CharField(max_length=15, db_index=True)
+    alternate_mobile = models.CharField(max_length=15, blank=True)
+    whatsapp = models.CharField(max_length=15, blank=True)
     email = models.EmailField(blank=True)
     state = models.CharField(max_length=80, blank=True)
     city = models.CharField(max_length=80, blank=True)
-    source = models.CharField(max_length=20, choices=Source.choices, default=Source.DIRECT, db_index=True)
+    pincode = models.CharField(max_length=10, blank=True)
+    address = models.TextField(blank=True)
+    source = models.CharField(max_length=40, default=Source.DIRECT, db_index=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.NEW, db_index=True)
+    heat = models.CharField(max_length=10, choices=Heat.choices, default=Heat.WARM, db_index=True)
+    category = models.ForeignKey(
+        "BusinessCategory", null=True, blank=True, on_delete=models.SET_NULL, related_name="leads"
+    )
+    campaign = models.ForeignKey(
+        "Campaign", null=True, blank=True, on_delete=models.SET_NULL, related_name="leads"
+    )
+    campaign_name = models.CharField(max_length=160, blank=True)
+    lead_type = models.CharField(max_length=80, blank=True)
+    product_interest = models.CharField(max_length=200, blank=True)
+    quantity_required = models.CharField(max_length=80, blank=True)
+    expected_budget = models.CharField(max_length=80, blank=True)
+    assigned_department = models.ForeignKey(
+        "Department", null=True, blank=True, on_delete=models.SET_NULL, related_name="leads"
+    )
     assigned_to = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="leads"
     )
-    product_interest = models.CharField(max_length=200, blank=True)
     notes = models.TextField(blank=True)
+    category_data = models.JSONField(default=dict, blank=True)
     next_follow_up = models.DateTimeField(null=True, blank=True, db_index=True)
     priority_score = models.PositiveSmallIntegerField(default=50)
     converted_dealer = models.ForeignKey(
         "customers.Customer", null=True, blank=True, on_delete=models.SET_NULL, related_name="from_leads"
     )
     lost_reason = models.CharField(max_length=255, blank=True)
+    import_batch = models.ForeignKey(
+        "LeadImportBatch", null=True, blank=True, on_delete=models.SET_NULL, related_name="leads"
+    )
+    import_row_number = models.PositiveIntegerField(null=True, blank=True)
+    is_deleted = models.BooleanField(default=False, db_index=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="leads_created"
     )
@@ -64,11 +99,15 @@ class Lead(TimeStamped):
         indexes = [
             models.Index(fields=["status", "assigned_to"]),
             models.Index(fields=["source", "status"]),
+            models.Index(fields=["mobile", "status"]),
+            models.Index(fields=["category", "status", "created_at"]),
         ]
 
     def save(self, *args, **kwargs):
         if not self.lead_number:
             self.lead_number = next_code(Lead, "lead_number", "LD")
+        if not self.whatsapp:
+            self.whatsapp = self.mobile
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -88,7 +127,13 @@ class LeadFollowUp(TimeStamped):
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="followups")
     due_at = models.DateTimeField(db_index=True)
     notes = models.CharField(max_length=255, blank=True)
-    is_done = models.BooleanField(default=False)
+    outcome = models.CharField(max_length=255, blank=True)
+    next_due_at = models.DateTimeField(null=True, blank=True)
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="lead_followups"
+    )
+    is_done = models.BooleanField(default=False, db_index=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
 
     class Meta:
@@ -339,7 +384,12 @@ class Payment(TimeStamped):
 
 class Department(models.Model):
     name = models.CharField(max_length=120, unique=True)
+    code = models.CharField(max_length=40, blank=True, db_index=True)
     description = models.CharField(max_length=255, blank=True)
+    category = models.ForeignKey(
+        "BusinessCategory", null=True, blank=True, on_delete=models.SET_NULL, related_name="sales_teams"
+    )
+    is_active = models.BooleanField(default=True)
 
     def __str__(self):
         return self.name
@@ -646,6 +696,9 @@ class Notification(TimeStamped):
         WARRANTY = "warranty", "Warranty Claim"
         TASK = "task", "Task"
         SERVICE = "service", "Service Ticket"
+        IMPORT = "import", "Bulk Import"
+        ASSIGN = "assign", "Lead Assignment"
+        CONVERT = "convert", "Lead Converted"
         SYSTEM = "system", "System"
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notifications")
@@ -660,3 +713,231 @@ class Notification(TimeStamped):
     class Meta:
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["user", "is_read", "-created_at"])]
+
+
+class BusinessCategory(TimeStamped):
+    name = models.CharField(max_length=80)
+    slug = models.SlugField(max_length=40, unique=True)
+    description = models.CharField(max_length=255, blank=True)
+    field_schema = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
+class LeadCustomField(TimeStamped):
+    class FieldType(models.TextChoices):
+        TEXT = "text", "Text"
+        NUMBER = "number", "Number"
+        SELECT = "select", "Select"
+        DATE = "date", "Date"
+        TEXTAREA = "textarea", "Textarea"
+
+    category = models.ForeignKey(BusinessCategory, on_delete=models.CASCADE, related_name="custom_fields")
+    key = models.SlugField(max_length=60)
+    label = models.CharField(max_length=120)
+    field_type = models.CharField(max_length=20, choices=FieldType.choices, default=FieldType.TEXT)
+    options = models.JSONField(default=list, blank=True)
+    is_required = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        unique_together = ("category", "key")
+        ordering = ["sort_order", "id"]
+
+
+class LeadSource(TimeStamped):
+    name = models.CharField(max_length=80)
+    code = models.SlugField(max_length=40, unique=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sort_order", "name"]
+
+    def __str__(self):
+        return self.name
+
+
+class Campaign(TimeStamped):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        ACTIVE = "active", "Active"
+        PAUSED = "paused", "Paused"
+        COMPLETED = "completed", "Completed"
+
+    campaign_number = models.CharField(max_length=30, unique=True, editable=False)
+    name = models.CharField(max_length=160)
+    category = models.ForeignKey(BusinessCategory, null=True, blank=True, on_delete=models.SET_NULL, related_name="campaigns")
+    platform = models.CharField(max_length=40, blank=True)
+    start_date = models.DateField(null=True, blank=True)
+    end_date = models.DateField(null=True, blank=True)
+    marketing_employee = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="campaigns"
+    )
+    budget = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE, db_index=True)
+    remarks = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def save(self, *args, **kwargs):
+        if not self.campaign_number:
+            self.campaign_number = next_code(Campaign, "campaign_number", "CMP")
+        super().save(*args, **kwargs)
+
+
+class LeadAssignment(TimeStamped):
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="assignments")
+    previous_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="lead_unassignments"
+    )
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="lead_assignments"
+    )
+    department = models.ForeignKey(Department, null=True, blank=True, on_delete=models.SET_NULL)
+    remarks = models.CharField(max_length=255, blank=True)
+    assigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="lead_assignment_actions"
+    )
+
+
+class LeadActivity(TimeStamped):
+    class Kind(models.TextChoices):
+        CREATED = "created", "Lead Created"
+        ASSIGNED = "assigned", "Lead Assigned"
+        CALL = "call", "Call Activity"
+        WHATSAPP = "whatsapp", "WhatsApp Activity"
+        EMAIL = "email", "Email Activity"
+        FOLLOWUP = "followup", "Follow-up Scheduled"
+        STATUS = "status", "Status Changed"
+        NOTE = "note", "Remarks Added"
+        QUOTATION = "quotation", "Quotation Created"
+        CONVERTED = "converted", "Lead Converted"
+        IMPORT = "import", "Imported"
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="activities")
+    kind = models.CharField(max_length=20, choices=Kind.choices, db_index=True)
+    title = models.CharField(max_length=200)
+    body = models.TextField(blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+
+
+class LeadStatusHistory(TimeStamped):
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="status_history")
+    previous_status = models.CharField(max_length=20, blank=True)
+    new_status = models.CharField(max_length=20)
+    remarks = models.CharField(max_length=255, blank=True)
+    changed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class LeadImportBatch(TimeStamped):
+    class Status(models.TextChoices):
+        PREVIEW = "preview", "Preview"
+        PROCESSING = "processing", "Processing"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    class DuplicateMode(models.TextChoices):
+        SKIP = "skip", "Skip Duplicate"
+        UPDATE = "update", "Update Existing"
+        CREATE_NEW = "create_new", "Import as New"
+
+    batch_number = models.CharField(max_length=30, unique=True, editable=False)
+    category = models.ForeignKey(BusinessCategory, null=True, blank=True, on_delete=models.SET_NULL)
+    source = models.CharField(max_length=40, blank=True)
+    campaign = models.ForeignKey(Campaign, null=True, blank=True, on_delete=models.SET_NULL)
+    campaign_name = models.CharField(max_length=160, blank=True)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="lead_imports")
+    file_name = models.CharField(max_length=255, blank=True)
+    duplicate_mode = models.CharField(max_length=20, choices=DuplicateMode.choices, default=DuplicateMode.SKIP)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PREVIEW, db_index=True)
+    total_rows = models.PositiveIntegerField(default=0)
+    success_count = models.PositiveIntegerField(default=0)
+    duplicate_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+    column_map = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def save(self, *args, **kwargs):
+        if not self.batch_number:
+            self.batch_number = next_code(LeadImportBatch, "batch_number", "IMP")
+        super().save(*args, **kwargs)
+
+
+class LeadImportRow(TimeStamped):
+    class Status(models.TextChoices):
+        VALID = "valid", "Valid"
+        DUPLICATE = "duplicate", "Duplicate"
+        FAILED = "failed", "Failed"
+        IMPORTED = "imported", "Imported"
+        UPDATED = "updated", "Updated"
+        SKIPPED = "skipped", "Skipped"
+
+    batch = models.ForeignKey(LeadImportBatch, on_delete=models.CASCADE, related_name="rows")
+    row_number = models.PositiveIntegerField()
+    status = models.CharField(max_length=20, choices=Status.choices, db_index=True)
+    error = models.CharField(max_length=255, blank=True)
+    payload = models.JSONField(default=dict, blank=True)
+    lead = models.ForeignKey(Lead, null=True, blank=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        ordering = ["row_number"]
+
+
+class LeadConversion(TimeStamped):
+    class Kind(models.TextChoices):
+        DEALER = "dealer", "Dealer"
+        COUNSELLING = "counselling", "Counselling / Admission"
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="conversions")
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    dealer = models.ForeignKey("customers.Customer", null=True, blank=True, on_delete=models.SET_NULL)
+    student_name = models.CharField(max_length=150, blank=True)
+    course = models.CharField(max_length=160, blank=True)
+    institute = models.CharField(max_length=160, blank=True)
+    notes = models.TextField(blank=True)
+    converted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+
+
+class LeadAssignmentRule(TimeStamped):
+    name = models.CharField(max_length=120)
+    category = models.ForeignKey(BusinessCategory, null=True, blank=True, on_delete=models.SET_NULL)
+    source = models.CharField(max_length=40, blank=True)
+    city = models.CharField(max_length=80, blank=True)
+    department = models.ForeignKey(Department, null=True, blank=True, on_delete=models.SET_NULL)
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="assignment_rules"
+    )
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class CounsellingAdmission(TimeStamped):
+    lead = models.OneToOneField(Lead, on_delete=models.PROTECT, related_name="admission")
+    student_name = models.CharField(max_length=150)
+    parent_name = models.CharField(max_length=150, blank=True)
+    student_mobile = models.CharField(max_length=15, blank=True)
+    parent_mobile = models.CharField(max_length=15, blank=True)
+    email = models.EmailField(blank=True)
+    course = models.CharField(max_length=160, blank=True)
+    institute = models.CharField(max_length=160, blank=True)
+    session = models.CharField(max_length=40, blank=True)
+    city = models.CharField(max_length=80, blank=True)
+    state = models.CharField(max_length=80, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)

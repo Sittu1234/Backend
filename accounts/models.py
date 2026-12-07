@@ -25,21 +25,27 @@ class UserManager(BaseUserManager):
 
 class User(AbstractBaseUser, PermissionsMixin):
     class Role(models.TextChoices):
-        ADMIN = "admin", "Admin / MD"
+        ADMIN = "admin", "Admin"
+        MD = "md", "MD"
         SALES = "sales", "Sales Executive"
         ACCOUNTANT = "accountant", "Accountant"
         HR = "hr", "HR"
-        MANAGER = "manager", "Manager"
+        MANAGER = "manager", "Sales Manager"
         TECHNICIAN = "technician", "Technician"
+        DIGITAL_MARKETING = "digital_marketing", "Digital Marketing Employee"
+        COUNSELLING = "counselling", "Counselling Executive"
         DEALER = "dealer", "Dealer Portal"
 
     STAFF_ROLES = (
         Role.ADMIN,
+        Role.MD,
         Role.SALES,
         Role.ACCOUNTANT,
         Role.HR,
         Role.MANAGER,
         Role.TECHNICIAN,
+        Role.DIGITAL_MARKETING,
+        Role.COUNSELLING,
     )
 
     name = models.CharField(max_length=150)
@@ -90,6 +96,22 @@ class User(AbstractBaseUser, PermissionsMixin):
     @property
     def is_admin(self):
         return self.role == self.Role.ADMIN or self.is_superuser
+
+    @property
+    def is_md(self):
+        return self.role == self.Role.MD
+
+    @property
+    def is_digital_marketing(self):
+        return self.role == self.Role.DIGITAL_MARKETING
+
+    @property
+    def is_counselling(self):
+        return self.role == self.Role.COUNSELLING
+
+    @property
+    def can_view_all_leads(self):
+        return self.is_admin or self.is_md or self.is_manager
 
     @property
     def is_sales(self):
