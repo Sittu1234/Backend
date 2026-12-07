@@ -140,6 +140,16 @@ class OfficeLocationSerializer(serializers.ModelSerializer):
         )
         read_only_fields = ("id", "created_at", "updated_at")
 
+    def to_internal_value(self, data):
+        from .geo import round_coord
+
+        payload = dict(data)
+        if payload.get("latitude") not in (None, ""):
+            payload["latitude"] = str(round_coord(payload.get("latitude")))
+        if payload.get("longitude") not in (None, ""):
+            payload["longitude"] = str(round_coord(payload.get("longitude")))
+        return super().to_internal_value(payload)
+
 
 class AttendanceSettingsSerializer(serializers.ModelSerializer):
     class Meta:

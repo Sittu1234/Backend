@@ -3,8 +3,16 @@ import math
 import os
 import urllib.parse
 import urllib.request
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
+
+
+def round_coord(value, places=7):
+    if value is None or value == "":
+        return None
+    q = Decimal("1e-%d" % places)
+    return Decimal(str(value)).quantize(q, rounding=ROUND_HALF_UP)
 
 
 def haversine_m(lat1, lon1, lat2, lon2):

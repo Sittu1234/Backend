@@ -7,7 +7,7 @@ from rest_framework.exceptions import ValidationError
 from accounts.models import User
 from enterprise.notify import notify
 
-from .geo import haversine_m, reverse_geocode
+from .geo import haversine_m, reverse_geocode, round_coord
 from .models import (
     Attendance,
     AttendanceAuditLog,
@@ -366,8 +366,8 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
     lat = lng = acc = None
     if latitude is not None and longitude is not None:
         try:
-            lat = float(latitude)
-            lng = float(longitude)
+            lat = float(round_coord(latitude))
+            lng = float(round_coord(longitude))
             acc = float(accuracy) if accuracy is not None else None
         except (TypeError, ValueError):
             raise ValidationError({"detail": "Invalid GPS coordinates."})
