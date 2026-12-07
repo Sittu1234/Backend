@@ -1,3 +1,5 @@
+from datetime import time as dtime
+
 from django.conf import settings
 from django.db import models
 
@@ -22,21 +24,21 @@ class OfficeLocation(models.Model):
 class AttendanceSettings(models.Model):
     """Singleton (pk=1). Configurable company attendance policy."""
 
-    morning_time = models.TimeField(default="09:00:00")
-    midday_time = models.TimeField(default="13:00:00")
-    evening_time = models.TimeField(default="17:00:00")
+    morning_time = models.TimeField(default=dtime(9, 0))
+    midday_time = models.TimeField(default=dtime(13, 0))
+    evening_time = models.TimeField(default=dtime(17, 0))
     grace_minutes = models.PositiveIntegerField(default=15)
     early_checkout_grace_minutes = models.PositiveIntegerField(default=15)
     half_day_hours = models.DecimalField(max_digits=4, decimal_places=2, default=4)
     require_gps = models.BooleanField(default=True)
     max_accuracy_m = models.PositiveIntegerField(default=100)
     allow_correction_requests = models.BooleanField(default=True)
-    morning_open = models.TimeField(default="07:00:00")
-    morning_close = models.TimeField(default="12:30:00")
-    midday_open = models.TimeField(default="12:00:00")
-    midday_close = models.TimeField(default="15:30:00")
-    evening_open = models.TimeField(default="16:00:00")
-    evening_close = models.TimeField(default="22:00:00")
+    morning_open = models.TimeField(default=dtime(6, 0))
+    morning_close = models.TimeField(default=dtime(23, 59, 59))
+    midday_open = models.TimeField(default=dtime(11, 0))
+    midday_close = models.TimeField(default=dtime(16, 0))
+    evening_open = models.TimeField(default=dtime(16, 0))
+    evening_close = models.TimeField(default=dtime(23, 59, 59))
     geocoding_provider = models.CharField(
         max_length=20,
         default="auto",

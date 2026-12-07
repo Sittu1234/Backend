@@ -16,7 +16,7 @@ class AttendanceSerializer(serializers.ModelSerializer):
     employee_id = serializers.CharField(source="user.employee_id", read_only=True)
     user_role = serializers.CharField(source="user.role", read_only=True)
     marked_by_name = serializers.CharField(source="marked_by.name", read_only=True)
-    office_name = serializers.CharField(source="office.name", read_only=True)
+    office_name = serializers.SerializerMethodField()
     process = serializers.SerializerMethodField()
 
     class Meta:
@@ -48,6 +48,10 @@ class AttendanceSerializer(serializers.ModelSerializer):
         )
         read_only_fields = ("id", "marked_by", "created_at", "updated_at")
 
+    def get_office_name(self, obj):
+        office = getattr(obj, "office", None)
+        return getattr(office, "name", "") or ""
+
     def get_process(self, obj):
         try:
             return attendance_process(obj)
@@ -74,13 +78,21 @@ class AttendanceSerializer(serializers.ModelSerializer):
 class AttendanceEventSerializer(serializers.ModelSerializer):
     user_name = serializers.CharField(source="user.name", read_only=True)
     employee_id = serializers.CharField(source="user.employee_id", read_only=True)
-    office_name = serializers.CharField(source="office.name", read_only=True)
-    office_lat = serializers.DecimalField(
-        source="office.latitude", max_digits=10, decimal_places=7, read_only=True, allow_null=True
-    )
-    office_lng = serializers.DecimalField(
-        source="office.longitude", max_digits=10, decimal_places=7, read_only=True, allow_null=True
-    )
+    office_name = serializers.SerializerMethodField()
+    office_lat = serializers.SerializerMethodField()
+    office_lng = serializers.SerializerMethodField()
+
+    def get_office_name(self, obj):
+        office = getattr(obj, "office", None)
+        return getattr(office, "name", "") or ""
+
+    def get_office_lat(self, obj):
+        office = getattr(obj, "office", None)
+        return getattr(office, "latitude", None)
+
+    def get_office_lng(self, obj):
+        office = getattr(obj, "office", None)
+        return getattr(office, "longitude", None)
 
     class Meta:
         model = AttendanceEvent

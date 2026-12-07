@@ -152,13 +152,29 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             if isinstance(detail, (list, tuple)) and detail:
                 return Response({"detail": str(detail[0])}, status=400)
             return Response({"detail": str(detail)}, status=400)
+        except Exception as exc:
+            return Response(
+                {"detail": f"Attendance could not be saved ({exc.__class__.__name__}). Try Check in again."},
+                status=400,
+            )
         log_activity(request.user, event_type, "Attendance", rec.id, f"{event_type} {rec.date}")
-        return Response(
-            {
-                "attendance": AttendanceSerializer(rec).data,
-                "event": AttendanceEventSerializer(event).data,
-            }
-        )
+        try:
+            return Response(
+                {
+                    "attendance": AttendanceSerializer(rec).data,
+                    "event": AttendanceEventSerializer(event).data,
+                }
+            )
+        except Exception:
+            return Response(
+                {
+                    "id": rec.id,
+                    "date": rec.date.isoformat(),
+                    "check_in": rec.check_in.strftime("%H:%M:%S") if rec.check_in else None,
+                    "check_out": rec.check_out.strftime("%H:%M:%S") if rec.check_out else None,
+                    "status": rec.status,
+                }
+            )
 
     @action(detail=False, methods=["post"])
     def check_in(self, request):
@@ -179,34 +195,42 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def today(self, request):
-        rec = self.get_queryset().filter(user=request.user, date=_today()).first()
-        att = AttendanceSerializer(rec).data if rec else None
+        empty = {
+            "attendance": None,
+            "events": [],
+            "settings": None,
+            "offices": [],
+            "server_time": now_local().isoformat(),
+            "timezone": "Asia/Kolkata",
+        }
+        try:
+            rec = self.get_queryset().filter(user=request.user, date=_today()).first()
+            att = AttendanceSerializer(rec).data if rec else None
+        except Exception:
+            rec = None
+            att = None
         if not gps_schema_ready():
+            empty["attendance"] = att
+            if att:
+                empty.update({k: att[k] for k in ("check_in", "check_out", "status") if k in att})
+            return Response(empty)
+        try:
+            events = AttendanceEvent.objects.filter(user=request.user, date=_today())
+            settings = AttendanceSettings.load()
+            offices = OfficeLocation.objects.filter(is_active=True)
             return Response(
                 {
                     "attendance": att,
-                    "events": [],
-                    "settings": None,
-                    "offices": [],
+                    "events": AttendanceEventSerializer(events, many=True).data,
+                    "settings": AttendanceSettingsSerializer(settings).data,
+                    "offices": OfficeLocationSerializer(offices, many=True).data,
                     "server_time": now_local().isoformat(),
                     "timezone": "Asia/Kolkata",
-                    **(att or {}),
                 }
             )
-        events = AttendanceEvent.objects.filter(user=request.user, date=_today())
-        settings = AttendanceSettings.load()
-        offices = OfficeLocation.objects.filter(is_active=True)
-        return Response(
-            {
-                "attendance": att,
-                "events": AttendanceEventSerializer(events, many=True).data,
-                "settings": AttendanceSettingsSerializer(settings).data,
-                "offices": OfficeLocationSerializer(offices, many=True).data,
-                "server_time": now_local().isoformat(),
-                "timezone": "Asia/Kolkata",
-                **(att or {}),
-            }
-        )
+        except Exception:
+            empty["attendance"] = att
+            return Response(empty)
 
     @action(detail=False, methods=["get"], permission_classes=[CanReviewAttendance])
     def roster(self, request):
@@ -215,7 +239,11 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             day = datetime.strptime(raw, "%Y-%m-%d").date()
         except ValueError:
             day = _today()
-        staff = staff_queryset(request.user).select_related("hr_profile__department").order_by("name")
+        staff = staff_queryset(request.user).order_by("name")
+        try:
+            staff = staff.select_related("hr_profile__department")
+        except Exception:
+            pass
         department = request.query_params.get("department")
         role = request.query_params.get("role")
         status_f = request.query_params.get("status")
