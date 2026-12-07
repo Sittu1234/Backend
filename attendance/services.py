@@ -1,0 +1,386 @@
+from datetime import datetime, timedelta
+
+from django.db import transaction
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
+
+from accounts.models import User
+from enterprise.notify import notify
+
+from .geo import haversine_m, reverse_geocode
+from .models import (
+    Attendance,
+    AttendanceAuditLog,
+    AttendanceCorrection,
+    AttendanceEvent,
+    AttendancePunchAttempt,
+    AttendanceSettings,
+    OfficeLocation,
+)
+
+
+def now_local():
+    return timezone.localtime()
+
+
+def today():
+    return now_local().date()
+
+
+def can_review_attendance(user):
+    return bool(
+        user
+        and user.is_authenticated
+        and (user.is_admin or getattr(user, "is_md", False) or user.role in (User.Role.HR, User.Role.MANAGER))
+    )
+
+
+def can_configure_attendance(user):
+    return bool(user and user.is_authenticated and (user.is_admin or user.role == User.Role.HR))
+
+
+def staff_queryset(viewer):
+    qs = User.objects.filter(is_active=True).exclude(role=User.Role.DEALER)
+    if viewer.is_admin or getattr(viewer, "is_md", False) or viewer.role == User.Role.HR:
+        return qs.exclude(role=User.Role.ADMIN) if not viewer.is_admin else qs.exclude(role=User.Role.DEALER)
+    if viewer.role == User.Role.MANAGER:
+        return qs.filter(manager=viewer)
+    return qs.filter(pk=viewer.pk)
+
+
+def _time_in_window(t, open_t, close_t):
+    if open_t <= close_t:
+        return open_t <= t <= close_t
+    return t >= open_t or t <= close_t
+
+
+def window_for(event_type, settings: AttendanceSettings):
+    if event_type == AttendanceEvent.EventType.CHECK_IN:
+        return settings.morning_open, settings.morning_close
+    if event_type == AttendanceEvent.EventType.MIDDAY:
+        return settings.midday_open, settings.midday_close
+    return settings.evening_open, settings.evening_close
+
+
+def nearest_office(lat, lng):
+    offices = list(OfficeLocation.objects.filter(is_active=True))
+    if not offices or lat is None or lng is None:
+        return None, None
+    best, best_d = None, None
+    for office in offices:
+        d = haversine_m(lat, lng, office.latitude, office.longitude)
+        if best_d is None or d < best_d:
+            best, best_d = office, d
+    return best, best_d
+
+
+def _record_attempt(user, day, event_type, lat, lng, acc, dist, reason, detail):
+    AttendancePunchAttempt.objects.create(
+        user=user,
+        date=day,
+        event_type=event_type,
+        latitude=lat,
+        longitude=lng,
+        accuracy_m=acc,
+        distance_m=dist,
+        reason=reason,
+        detail=detail[:255],
+    )
+
+
+def _notify_admins(kind_title, body, link="/attendance"):
+    from enterprise.models import Notification
+
+    for admin in User.objects.filter(is_active=True, role=User.Role.ADMIN):
+        notify(admin, Notification.Kind.SYSTEM, kind_title, body, link=link)
+
+
+def refresh_day(user, day, settings=None):
+    settings = settings or AttendanceSettings.load()
+    rec = Attendance.objects.filter(user=user, date=day).first()
+    if not rec:
+        return None
+    if rec.status in (Attendance.Status.LEAVE, Attendance.Status.HOLIDAY, Attendance.Status.WEEKLY_OFF):
+        return rec
+    events = {e.event_type: e for e in AttendanceEvent.objects.filter(user=user, date=day)}
+    cin = events.get(AttendanceEvent.EventType.CHECK_IN)
+    mid = events.get(AttendanceEvent.EventType.MIDDAY)
+    cout = events.get(AttendanceEvent.EventType.CHECK_OUT)
+    rec.check_in = timezone.localtime(cin.marked_at).time().replace(microsecond=0) if cin else rec.check_in
+    rec.midday_at = timezone.localtime(mid.marked_at).time().replace(microsecond=0) if mid else rec.midday_at
+    rec.check_out = timezone.localtime(cout.marked_at).time().replace(microsecond=0) if cout else rec.check_out
+    rec.office = (cin or mid or cout).office if (cin or mid or cout) else rec.office
+
+    missing = []
+    if not cin:
+        missing.append("check_in")
+    if not mid:
+        missing.append("midday")
+    if not cout:
+        missing.append("check_out")
+    rec.missing_events = ",".join(missing)
+
+    rec.is_late = False
+    rec.late_minutes = 0
+    rec.early_checkout_minutes = 0
+    rec.working_minutes = 0
+    if cin:
+        start = datetime.combine(day, settings.morning_time)
+        grace = start + timedelta(minutes=settings.grace_minutes)
+        actual = datetime.combine(day, rec.check_in)
+        if actual > grace:
+            rec.is_late = True
+            rec.late_minutes = int((actual - grace).total_seconds() // 60)
+    if cout and rec.check_in:
+        start_dt = datetime.combine(day, rec.check_in)
+        end_dt = datetime.combine(day, rec.check_out)
+        if end_dt < start_dt:
+            end_dt += timedelta(days=1)
+        rec.working_minutes = int((end_dt - start_dt).total_seconds() // 60)
+        close = datetime.combine(day, settings.evening_time)
+        early_limit = close - timedelta(minutes=settings.early_checkout_grace_minutes)
+        actual_out = datetime.combine(day, rec.check_out)
+        if actual_out < early_limit:
+            rec.early_checkout_minutes = int((early_limit - actual_out).total_seconds() // 60)
+
+    if rec.status not in (Attendance.Status.LEAVE, Attendance.Status.HOLIDAY, Attendance.Status.WEEKLY_OFF, Attendance.Status.ABSENT):
+        hours = rec.working_minutes / 60.0 if rec.working_minutes else 0
+        if cin and cout and hours and hours < float(settings.half_day_hours):
+            rec.status = Attendance.Status.HALF_DAY
+        elif cin:
+            rec.status = Attendance.Status.PRESENT
+    rec.save()
+    return rec
+
+
+@transaction.atomic
+def mark_attendance_event(request, event_type, latitude=None, longitude=None, accuracy=None, client_timestamp=None):
+    user = request.user
+    settings = AttendanceSettings.load()
+    now = now_local()
+    day = now.date()
+    clock = now.time().replace(microsecond=0)
+
+    if event_type not in AttendanceEvent.EventType.values:
+        raise ValidationError({"detail": "Invalid attendance event."})
+
+    if AttendanceEvent.objects.filter(user=user, date=day, event_type=event_type).exists():
+        raise ValidationError({"detail": "This attendance event is already submitted for today."})
+
+    if event_type == AttendanceEvent.EventType.CHECK_OUT:
+        if not AttendanceEvent.objects.filter(
+            user=user, date=day, event_type=AttendanceEvent.EventType.CHECK_IN
+        ).exists() and not Attendance.objects.filter(user=user, date=day, check_in__isnull=False).exists():
+            raise ValidationError({"detail": "Morning check-in is required before check-out."})
+
+    open_t, close_t = window_for(event_type, settings)
+    if not _time_in_window(clock, open_t, close_t):
+        _record_attempt(user, day, event_type, latitude, longitude, accuracy, None, "window", "Attendance window expired or not open yet.")
+        raise ValidationError(
+            {
+                "detail": f"The {event_type.replace('_', ' ')} window is {open_t.strftime('%H:%M')}–{close_t.strftime('%H:%M')} (Asia/Kolkata)."
+            }
+        )
+
+    lat = lng = acc = None
+    if latitude is not None and longitude is not None:
+        try:
+            lat = float(latitude)
+            lng = float(longitude)
+            acc = float(accuracy) if accuracy is not None else None
+        except (TypeError, ValueError):
+            raise ValidationError({"detail": "Invalid GPS coordinates."})
+
+    if settings.require_gps and (lat is None or lng is None):
+        raise ValidationError({"detail": "GPS location is required to mark attendance."})
+
+    office, distance = None, None
+    inside = False
+    gps_status = AttendanceEvent.GpsStatus.UNAVAILABLE
+    flagged = False
+    flag_reason = ""
+
+    if lat is not None:
+        office, distance = nearest_office(lat, lng)
+        if not office:
+            raise ValidationError({"detail": "No office location is configured. Ask Admin to set the office geofence."})
+        gps_status = AttendanceEvent.GpsStatus.OK
+        if acc is not None and acc > settings.max_accuracy_m:
+            gps_status = AttendanceEvent.GpsStatus.INACCURATE
+            _record_attempt(user, day, event_type, lat, lng, acc, distance, "accuracy", "GPS accuracy is insufficient.")
+            raise ValidationError(
+                {"detail": f"GPS accuracy is {int(acc)} m. Required within {settings.max_accuracy_m} m. Move outdoors and retry."}
+            )
+        inside = distance <= office.radius_m
+        if not inside:
+            gps_status = AttendanceEvent.GpsStatus.OUTSIDE
+            _record_attempt(
+                user,
+                day,
+                event_type,
+                lat,
+                lng,
+                acc,
+                distance,
+                "geofence",
+                f"Outside office by {int(distance)} m (allowed {office.radius_m} m).",
+            )
+            _notify_admins(
+                "Outside geofence attempt",
+                f"{user.name} tried {event_type.replace('_', ' ')} {int(distance)} m from {office.name}.",
+            )
+            raise ValidationError(
+                {
+                    "detail": "You are outside the office location.",
+                    "code": "OUTSIDE_GEOFENCE",
+                    "distance_m": round(distance, 1),
+                    "radius_m": office.radius_m,
+                    "office": office.name,
+                }
+            )
+        if distance and distance > 50000:
+            flagged = True
+            flag_reason = "Distance from office exceeds 50 km; possible spoofed location."
+            gps_status = AttendanceEvent.GpsStatus.SUSPECT
+        if acc is not None and acc < 1:
+            flagged = True
+            flag_reason = (flag_reason + " ").strip() + "Unusually precise GPS reading flagged for review."
+            gps_status = AttendanceEvent.GpsStatus.SUSPECT
+
+    address = ""
+    if lat is not None:
+        address = reverse_geocode(lat, lng, settings.geocoding_provider)
+    if not address:
+        address = "Address unavailable"
+
+    ua = (request.META.get("HTTP_USER_AGENT") or "")[:255]
+    device = "mobile" if any(x in ua.lower() for x in ("mobile", "android", "iphone", "ipad")) else "desktop"
+
+    rec, _ = Attendance.objects.get_or_create(
+        user=user,
+        date=day,
+        defaults={"status": Attendance.Status.PRESENT, "marked_by": user, "office": office},
+    )
+    if rec.status in (Attendance.Status.LEAVE, Attendance.Status.HOLIDAY, Attendance.Status.WEEKLY_OFF):
+        raise ValidationError({"detail": f"Attendance is already marked as {rec.status} for today."})
+
+    event = AttendanceEvent.objects.create(
+        user=user,
+        date=day,
+        event_type=event_type,
+        marked_at=now,
+        latitude=lat,
+        longitude=lng,
+        accuracy_m=acc,
+        address=address,
+        distance_m=distance,
+        inside_geofence=inside,
+        gps_status=gps_status,
+        office=office,
+        source=AttendanceEvent.Source.GPS,
+        user_agent=ua,
+        device_info=device,
+        flagged=flagged,
+        flag_reason=flag_reason.strip(),
+    )
+    AttendanceAuditLog.objects.create(
+        attendance=rec,
+        event=event,
+        actor=user,
+        action="mark_event",
+        snapshot={
+            "event_type": event_type,
+            "marked_at": now.isoformat(),
+            "lat": lat,
+            "lng": lng,
+            "inside": inside,
+            "source": "gps",
+        },
+    )
+    refresh_day(user, day, settings)
+    rec.refresh_from_db()
+
+    if rec.is_late and event_type == AttendanceEvent.EventType.CHECK_IN:
+        _notify_admins("Late arrival", f"{user.name} checked in late by {rec.late_minutes} min.")
+
+    return rec, event
+
+
+@transaction.atomic
+def apply_correction(correction: AttendanceCorrection, reviewer, approve: bool, remarks=""):
+    correction.reviewed_by = reviewer
+    correction.reviewed_at = now_local()
+    correction.remarks = remarks or correction.remarks
+    if not approve:
+        correction.status = AttendanceCorrection.Status.REJECTED
+        correction.save()
+        AttendanceAuditLog.objects.create(
+            correction=correction, actor=reviewer, action="reject_correction", snapshot={"remarks": remarks}
+        )
+        from enterprise.models import Notification
+
+        notify(
+            correction.user,
+            Notification.Kind.SYSTEM,
+            "Attendance correction rejected",
+            remarks or "Your attendance correction was rejected.",
+            link="/attendance",
+        )
+        return correction
+
+    if AttendanceEvent.objects.filter(
+        user=correction.user, date=correction.date, event_type=correction.event_type
+    ).exists():
+        correction.status = AttendanceCorrection.Status.APPROVED
+        correction.save()
+        AttendanceAuditLog.objects.create(
+            correction=correction,
+            actor=reviewer,
+            action="approve_correction_existing",
+            snapshot={"note": "Original GPS event kept; correction approved without overwrite."},
+        )
+        return correction
+
+    settings = AttendanceSettings.load()
+    now = now_local()
+    t = correction.requested_time or now.time().replace(microsecond=0)
+    marked_at = timezone.make_aware(datetime.combine(correction.date, t))
+    rec, _ = Attendance.objects.get_or_create(
+        user=correction.user,
+        date=correction.date,
+        defaults={"status": Attendance.Status.PRESENT, "marked_by": reviewer},
+    )
+    event = AttendanceEvent.objects.create(
+        user=correction.user,
+        date=correction.date,
+        event_type=correction.event_type,
+        marked_at=marked_at,
+        address="Address unavailable",
+        inside_geofence=False,
+        gps_status=AttendanceEvent.GpsStatus.UNAVAILABLE,
+        source=AttendanceEvent.Source.CORRECTION,
+        device_info="correction",
+        flagged=True,
+        flag_reason="Created from approved correction; original GPS was not captured.",
+    )
+    AttendanceAuditLog.objects.create(
+        attendance=rec,
+        event=event,
+        correction=correction,
+        actor=reviewer,
+        action="approve_correction",
+        snapshot={"event_type": correction.event_type, "reason": correction.reason, "original_gps_preserved": True},
+    )
+    correction.status = AttendanceCorrection.Status.APPROVED
+    correction.save()
+    refresh_day(correction.user, correction.date, settings)
+    from enterprise.models import Notification
+
+    notify(
+        correction.user,
+        Notification.Kind.SYSTEM,
+        "Attendance correction approved",
+        f"{correction.event_type.replace('_', ' ')} on {correction.date} was approved.",
+        link="/attendance",
+    )
+    return correction
