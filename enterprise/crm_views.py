@@ -308,7 +308,7 @@ class LeadViewSet(viewsets.ModelViewSet):
     permission_classes = [CanManageLeads]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
     search_fields = ["lead_number", "company_name", "contact_person", "mobile", "email", "city", "whatsapp"]
-    filterset_fields = ["status", "source", "assigned_to", "state", "city", "category", "campaign", "heat", "created_by"]
+    filterset_fields = ["status", "source", "assigned_to", "state", "city", "category", "campaign", "heat", "created_by", "import_batch"]
     ordering_fields = ["created_at", "priority_score", "next_follow_up", "company_name"]
 
     def get_queryset(self):
@@ -738,7 +738,7 @@ class LeadViewSet(viewsets.ModelViewSet):
         batch.duplicate_count = batch.rows.filter(status="duplicate").count()
         batch.failed_count = batch.rows.filter(status="failed").count()
         batch.save()
-        return Response({"batch": LeadImportBatchSerializer(batch).data, "rows": preview[:200], "headers": headers})
+        return Response({"batch": LeadImportBatchSerializer(batch).data, "rows": preview[:3000], "headers": headers})
 
     def _confirm_batch(self, request):
         user = request.user
@@ -892,6 +892,33 @@ class LeadImportBatchViewSet(viewsets.ReadOnlyModelViewSet):
         if not user.can_view_all_leads:
             return qs.filter(uploaded_by=user)
         return qs
+
+    @action(detail=True, methods=["get"])
+    def sheet(self, request, pk=None):
+        batch = self.get_object()
+        rows = list(batch.rows.select_related("lead").all())
+        columns = []
+        seen = set()
+        for r in rows:
+            for key in r.payload or {}:
+                if key not in seen:
+                    seen.add(key)
+                    columns.append(key)
+        data = []
+        for r in rows:
+            payload = r.payload or {}
+            data.append(
+                {
+                    "id": r.id,
+                    "lead": r.lead_id,
+                    "lead_number": r.lead.lead_number if r.lead else "",
+                    "row_number": r.row_number,
+                    "row_status": r.status,
+                    "error": r.error,
+                    **{k: payload.get(k, "") for k in columns},
+                }
+            )
+        return Response({"batch": LeadImportBatchSerializer(batch).data, "columns": columns, "rows": data})
 
     @action(detail=True, methods=["get"])
     def rows(self, request, pk=None):
