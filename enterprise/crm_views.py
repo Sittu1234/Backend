@@ -516,6 +516,38 @@ class LeadViewSet(viewsets.ModelViewSet):
         return Response({"pipeline": data, "followups_due": due.count(), "hot": qs.filter(heat="hot").count()})
 
     @action(detail=False, methods=["get"])
+    def added_summary(self, request):
+        qs = self.filter_queryset(self.get_queryset())
+        dates = list(qs.dates("created_at", "day"))[-40:]
+        by_date = []
+        for day in reversed(dates):
+            day_qs = qs.filter(created_at__date=day)
+            cats = list(day_qs.values("category__name").annotate(n=Count("id")).order_by("-n"))
+            sources = list(day_qs.values("source").annotate(n=Count("id")).order_by("-n"))
+            people = list(day_qs.values("created_by__name").annotate(n=Count("id")).order_by("-n"))
+            related = []
+            related += [f"{c['category__name'] or 'No category'} ({c['n']})" for c in cats]
+            related += [f"{s['source'] or 'other'} ({s['n']})" for s in sources]
+            by_date.append(
+                {
+                    "date": str(day),
+                    "count": day_qs.count(),
+                    "related": " · ".join(related),
+                    "categories": cats,
+                    "sources": sources,
+                    "uploaded_by": people,
+                }
+            )
+        return Response(
+            {
+                "total": qs.count(),
+                "by_date": by_date,
+                "by_category": list(qs.values("category__name").annotate(n=Count("id")).order_by("-n")),
+                "by_source": list(qs.values("source").annotate(n=Count("id")).order_by("-n")),
+            }
+        )
+
+    @action(detail=False, methods=["get"])
     def dashboard(self, request):
         qs = self.filter_queryset(self.get_queryset())
         today = timezone.localdate()
