@@ -941,3 +941,63 @@ class CounsellingAdmission(TimeStamped):
     city = models.CharField(max_length=80, blank=True)
     state = models.CharField(max_length=80, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+
+
+class LeadCall(TimeStamped):
+    """Manual or verified telephony call against an existing lead. Duration stays empty unless provided."""
+
+    class CallType(models.TextChoices):
+        OUTGOING = "outgoing", "Outgoing"
+        INCOMING = "incoming", "Incoming"
+
+    class Outcome(models.TextChoices):
+        CONNECTED = "connected", "Connected"
+        NOT_CONNECTED = "not_connected", "Not Connected"
+        BUSY = "busy", "Busy"
+        NO_ANSWER = "no_answer", "No Answer"
+        SWITCHED_OFF = "switched_off", "Switched Off"
+        WRONG_NUMBER = "wrong_number", "Wrong Number"
+        INTERESTED = "interested", "Interested"
+        NOT_INTERESTED = "not_interested", "Not Interested"
+        CALLBACK = "callback", "Call Back Requested"
+
+    class Source(models.TextChoices):
+        MANUAL = "manual", "Manual log"
+        TELEPHONY = "telephony", "Verified telephony"
+
+    lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="calls")
+    employee = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="lead_calls"
+    )
+    called_at = models.DateTimeField(db_index=True)
+    duration_seconds = models.PositiveIntegerField(
+        null=True, blank=True, help_text="Only store verified or user-entered duration. Never invent."
+    )
+    call_type = models.CharField(max_length=20, choices=CallType.choices, default=CallType.OUTGOING)
+    outcome = models.CharField(max_length=30, choices=Outcome.choices, db_index=True)
+    notes = models.TextField(blank=True)
+    next_follow_up = models.DateTimeField(null=True, blank=True)
+    source = models.CharField(max_length=20, choices=Source.choices, default=Source.MANUAL)
+    verified = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-called_at"]
+        indexes = [models.Index(fields=["employee", "called_at"]), models.Index(fields=["lead", "called_at"])]
+
+
+class SalesTarget(TimeStamped):
+    employee = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="sales_targets")
+    month = models.DateField(help_text="First day of the month")
+    category = models.ForeignKey(BusinessCategory, null=True, blank=True, on_delete=models.SET_NULL)
+    lead_target = models.PositiveIntegerField(default=0)
+    daily_call_target = models.PositiveIntegerField(default=0)
+    connected_call_target = models.PositiveIntegerField(default=0)
+    hot_lead_target = models.PositiveIntegerField(default=0)
+    followup_target = models.PositiveIntegerField(default=0)
+    conversion_target = models.PositiveIntegerField(default=0)
+    revenue_target = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    hot_lead_sla_hours = models.PositiveIntegerField(default=24)
+
+    class Meta:
+        unique_together = ("employee", "month", "category")
+        ordering = ["-month", "employee_id"]

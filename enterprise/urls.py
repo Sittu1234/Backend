@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from . import crm_views, views
+from . import crm_views, performance_views, views
 
 router = DefaultRouter()
 router.register("leads", crm_views.LeadViewSet, basename="leads")
@@ -12,7 +12,9 @@ router.register("campaigns", crm_views.CampaignViewSet, basename="campaigns")
 router.register("lead-imports", crm_views.LeadImportBatchViewSet, basename="lead-imports")
 router.register("followups", crm_views.FollowUpViewSet, basename="followups")
 router.register("assignment-rules", crm_views.LeadAssignmentRuleViewSet, basename="assignment-rules")
-router.register("sales-teams", crm_views.SalesTeamViewSet, basename="sales-teams")
+router.register("sales-teams", performance_views.SalesTeamViewSet, basename="sales-teams")
+router.register("lead-calls", performance_views.LeadCallViewSet, basename="lead-calls")
+router.register("sales-targets", performance_views.SalesTargetViewSet, basename="sales-targets")
 router.register("warehouses", views.WarehouseViewSet, basename="warehouses")
 router.register("stock", views.StockBalanceViewSet, basename="stock")
 router.register("stock-moves", views.StockMovementViewSet, basename="stock-moves")
