@@ -117,8 +117,36 @@ def _fmt_time(value):
     return str(value)[:8]
 
 
-def legacy_punch(user, event_type):
-    """Time-only punch against the original attendance table (pre-GPS migration)."""
+def _as_clock(value):
+    if not value:
+        return None
+    if hasattr(value, "hour"):
+        return value
+    raw = str(value)
+    if len(raw) >= 8 and raw[2] == ":":
+        return datetime.strptime(raw[:8], "%H:%M:%S").time()
+    if len(raw) >= 5:
+        return datetime.strptime(raw[:5], "%H:%M").time()
+    return None
+
+
+def _working_status(check_in, check_out, half_day_hours=4):
+    cin = _as_clock(check_in)
+    cout = _as_clock(check_out)
+    if not cin or not cout:
+        return None, None
+    start = datetime.combine(today(), cin)
+    end = datetime.combine(today(), cout)
+    if end < start:
+        end += timedelta(days=1)
+    mins = int((end - start).total_seconds() // 60)
+    status = "half_day" if (mins / 60.0) < float(half_day_hours) else "present"
+    return mins, status
+
+
+def record_punch(user, event_type):
+    """Single write to attendance_attendance (check-in / check-out / midday)."""
+    event_type = str(event_type or "").strip()
     now = now_local()
     day = now.date()
     clock = now.time().replace(microsecond=0)
@@ -165,26 +193,66 @@ def legacy_punch(user, event_type):
                 "date": day.isoformat(),
                 "check_in": clock.strftime("%H:%M:%S"),
                 "check_out": _fmt_time(row[2]) if row else None,
+                "midday_at": None,
                 "status": "present",
+                "process": {"day_type": "in_progress", "label": "In progress", "working_label": "—", "flags": []},
             }
         if event_type == "check_out":
             if not row or not row[1]:
                 raise ValidationError({"detail": "Check in first."})
             if row[2]:
                 raise ValidationError({"detail": "Already checked out today."})
+            mins, status = _working_status(row[1], clock)
+            status = status or (row[3] or "present")
             c.execute(
-                "UPDATE attendance_attendance SET check_out = %s, updated_at = %s WHERE id = %s",
-                [clock, ts, row[0]],
+                "UPDATE attendance_attendance SET check_out = %s, status = %s, updated_at = %s WHERE id = %s",
+                [clock, status, ts, row[0]],
             )
+            hours = (mins or 0) / 60.0
+            day_type = "half_day" if status == "half_day" else "full_day"
             return {
                 "id": row[0],
                 "user": user.pk,
                 "date": day.isoformat(),
                 "check_in": _fmt_time(row[1]),
                 "check_out": clock.strftime("%H:%M:%S"),
+                "status": status,
+                "working_minutes": mins or 0,
+                "process": {
+                    "day_type": day_type,
+                    "label": "Half day" if day_type == "half_day" else "Full day",
+                    "working_label": f"{(mins or 0) // 60}h {(mins or 0) % 60:02d}m" if mins else "—",
+                    "flags": [],
+                },
+            }
+        if event_type == "midday":
+            if not row or not row[1]:
+                raise ValidationError({"detail": "Check in first."})
+            if gps_schema_ready():
+                try:
+                    c.execute(
+                        "UPDATE attendance_attendance SET midday_at = %s, updated_at = %s WHERE id = %s",
+                        [clock, ts, row[0]],
+                    )
+                except Exception:
+                    try:
+                        connection.rollback()
+                    except Exception:
+                        pass
+            return {
+                "id": row[0],
+                "user": user.pk,
+                "date": day.isoformat(),
+                "check_in": _fmt_time(row[1]),
+                "check_out": _fmt_time(row[2]),
+                "midday_at": clock.strftime("%H:%M:%S"),
                 "status": row[3] or "present",
             }
-        raise ValidationError({"detail": "Midday verification needs the GPS attendance migration on the server."})
+        raise ValidationError({"detail": "Invalid attendance event."})
+
+
+def legacy_punch(user, event_type):
+    return record_punch(user, event_type)
 
 
 def refresh_day(user, day, settings=None):

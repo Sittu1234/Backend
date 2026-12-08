@@ -2,7 +2,7 @@ import csv
 from datetime import datetime, timedelta
 from io import StringIO
 
-from django.db import DatabaseError, connection, transaction
+from django.db import connection
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import viewsets
@@ -38,8 +38,7 @@ from .services import (
     can_configure_attendance,
     can_review_attendance,
     gps_schema_ready,
-    legacy_punch,
-    mark_attendance_event,
+    record_punch,
     now_local,
     refresh_day,
     staff_queryset,
@@ -57,16 +56,6 @@ def _today():
 
 def _now_time():
     return _now().time().replace(microsecond=0)
-
-
-def _gps_payload(request):
-    data = request.data if hasattr(request, "data") else {}
-    return {
-        "latitude": data.get("latitude"),
-        "longitude": data.get("longitude"),
-        "accuracy": data.get("accuracy") if data.get("accuracy") is not None else data.get("accuracy_m"),
-        "client_timestamp": data.get("client_timestamp"),
-    }
 
 
 class CanReviewAttendance(BasePermission):
@@ -136,72 +125,37 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 return str(detail[0])
             return str(detail)
 
-        # GPS must never abort the DB transaction used for the real punch.
         try:
             connection.rollback()
         except Exception:
             pass
-
-        saved = None
-        if event_type in (AttendanceEvent.EventType.CHECK_IN, AttendanceEvent.EventType.CHECK_OUT, "check_in", "check_out"):
-            try:
-                saved = legacy_punch(request.user, event_type)
-            except ValidationError as exc:
-                return Response({"detail": _err(exc)}, status=400)
-            except Exception as exc:
-                try:
-                    connection.rollback()
-                except Exception:
-                    pass
-                return Response({"detail": f"Could not save attendance ({exc.__class__.__name__})."}, status=400)
-
         try:
-            if gps_schema_ready():
-                with transaction.atomic():
-                    rec, event = mark_attendance_event(request, event_type, **_gps_payload(request))
-                try:
-                    log_activity(request.user, event_type, "Attendance", rec.id, f"{event_type} {rec.date}")
-                    return Response(
-                        {
-                            "attendance": AttendanceSerializer(rec).data,
-                            "event": AttendanceEventSerializer(event).data,
-                            **(saved or {}),
-                        }
-                    )
-                except Exception:
-                    return Response(saved or {"status": rec.status, "id": rec.id})
+            saved = record_punch(request.user, event_type)
+            try:
+                log_activity(request.user, str(event_type), "Attendance", saved.get("id"), f"{event_type} {saved.get('date')}")
+            except Exception:
+                pass
+            return Response(saved)
         except ValidationError as exc:
-            if saved:
-                return Response(saved)
             return Response({"detail": _err(exc)}, status=400)
-        except Exception:
+        except Exception as exc:
             try:
                 connection.rollback()
             except Exception:
                 pass
-            if saved:
-                return Response(saved)
-
-        if saved:
-            return Response(saved)
-        return Response({"detail": "Attendance could not be recorded."}, status=400)
+            return Response({"detail": f"Could not save attendance ({exc.__class__.__name__})."}, status=400)
 
     @action(detail=False, methods=["post"])
     def check_in(self, request):
-        return self._event_or_error(request, AttendanceEvent.EventType.CHECK_IN)
+        return self._event_or_error(request, "check_in")
 
     @action(detail=False, methods=["post"])
     def check_out(self, request):
-        return self._event_or_error(request, AttendanceEvent.EventType.CHECK_OUT)
+        return self._event_or_error(request, "check_out")
 
     @action(detail=False, methods=["post"])
     def midday(self, request):
-        return self._event_or_error(request, AttendanceEvent.EventType.MIDDAY)
-
-    @action(detail=False, methods=["post"])
-    def mark_event(self, request):
-        event_type = request.data.get("event_type") or request.data.get("event")
-        return self._event_or_error(request, event_type)
+        return self._event_or_error(request, "midday")
 
     @action(detail=False, methods=["get"])
     def today(self, request):
