@@ -90,17 +90,20 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             if gps_schema_ready():
                 qs = Attendance.objects.select_related("user", "marked_by", "office")
             else:
-                qs = Attendance.objects.defer(
-                    "midday_at",
-                    "late_minutes",
-                    "early_checkout_minutes",
-                    "working_minutes",
-                    "is_late",
-                    "missing_events",
-                    "office",
+                qs = Attendance.objects.only(
+                    "id",
+                    "user",
+                    "date",
+                    "check_in",
+                    "check_out",
+                    "status",
+                    "notes",
+                    "marked_by",
+                    "created_at",
+                    "updated_at",
                 ).select_related("user", "marked_by")
         except Exception:
-            qs = Attendance.objects.none()
+            qs = Attendance.objects.only("id", "user", "date", "check_in", "check_out", "status", "notes", "created_at", "updated_at")
         user = self.request.user
         if can_review_attendance(user):
             if user.role == User.Role.MANAGER and not user.is_admin:
@@ -449,32 +452,103 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def history(self, request):
-        qs = self.get_queryset()
+        try:
+            connection.rollback()
+        except Exception:
+            pass
         date_from = request.query_params.get("from") or request.query_params.get("date_from")
+        if not date_from:
+            date_from = (_today() - timedelta(days=90)).isoformat()
         date_to = request.query_params.get("to") or request.query_params.get("date_to")
         user_id = request.query_params.get("user")
-        if date_from:
-            qs = qs.filter(date__gte=date_from)
-        if date_to:
-            qs = qs.filter(date__lte=date_to)
-        if user_id and can_review_attendance(request.user):
-            qs = qs.filter(user_id=user_id)
-        data = AttendanceSerializer(qs[:200], many=True).data
-        event_qs = AttendanceEvent.objects.filter(user=request.user)
-        if can_review_attendance(request.user) and user_id:
-            event_qs = AttendanceEvent.objects.filter(user_id=user_id)
-        elif can_review_attendance(request.user) and not user_id:
-            event_qs = AttendanceEvent.objects.filter(user__in=staff_queryset(request.user))
-        if date_from:
-            event_qs = event_qs.filter(date__gte=date_from)
-        if date_to:
-            event_qs = event_qs.filter(date__lte=date_to)
-        return Response(
-            {
-                "rows": data,
-                "events": AttendanceEventSerializer(event_qs.order_by("-date", "event_type")[:400], many=True).data,
-            }
-        )
+        try:
+            qs = self.get_queryset().filter(date__gte=date_from)
+            if date_to:
+                qs = qs.filter(date__lte=date_to)
+            if user_id and can_review_attendance(request.user):
+                qs = qs.filter(user_id=user_id)
+            data = AttendanceSerializer(qs.order_by("-date")[:200], many=True).data
+            events = []
+            if gps_schema_ready():
+                event_qs = AttendanceEvent.objects.filter(date__gte=date_from)
+                if not can_review_attendance(request.user):
+                    event_qs = event_qs.filter(user=request.user)
+                elif user_id:
+                    event_qs = event_qs.filter(user_id=user_id)
+                if date_to:
+                    event_qs = event_qs.filter(date__lte=date_to)
+                events = AttendanceEventSerializer(event_qs.order_by("-date", "event_type")[:400], many=True).data
+            return Response({"rows": data, "events": events})
+        except Exception:
+            att = Attendance._meta.db_table
+            usr = User._meta.db_table
+            sql = f"""
+                SELECT a.id, a.user_id, u.name, u.employee_id, a.date, a.check_in, a.check_out, a.status
+                FROM {att} a
+                JOIN {usr} u ON u.id = a.user_id
+                WHERE a.date >= %s
+            """
+            params: list = [date_from]
+            if date_to:
+                sql += " AND a.date <= %s"
+                params.append(date_to)
+            if not can_review_attendance(request.user):
+                sql += " AND a.user_id = %s"
+                params.append(request.user.pk)
+            elif user_id:
+                sql += " AND a.user_id = %s"
+                params.append(user_id)
+            sql += " ORDER BY a.date DESC LIMIT 200"
+            rows = []
+            with connection.cursor() as c:
+                c.execute(sql, params)
+                for rec in c.fetchall():
+                    cin, cout = rec[5], rec[6]
+                    minutes = 0
+                    if cin and cout:
+                        t0 = datetime.combine(_today(), cin) if hasattr(cin, "hour") else None
+                        t1 = datetime.combine(_today(), cout) if hasattr(cout, "hour") else None
+                        if t0 and t1:
+                            if t1 < t0:
+                                t1 += timedelta(days=1)
+                            minutes = int((t1 - t0).total_seconds() // 60)
+                    hours = minutes / 60.0
+                    status = rec[7] or "present"
+                    if status not in ("leave", "absent", "holiday", "weekly_off"):
+                        if cin and cout and hours and hours < 4:
+                            day_type, label = "half_day", "Half day"
+                        elif cin and cout:
+                            day_type, label = "full_day", "Full day"
+                        elif cin:
+                            day_type, label = "in_progress", "In progress"
+                        else:
+                            day_type, label = "unmarked", "Not marked"
+                    else:
+                        day_type, label = status, status.replace("_", " ").title()
+                    rows.append(
+                        {
+                            "id": rec[0],
+                            "user": rec[1],
+                            "user_name": rec[2],
+                            "employee_id": rec[3],
+                            "date": rec[4].isoformat() if hasattr(rec[4], "isoformat") else str(rec[4]),
+                            "check_in": rec[5].strftime("%H:%M:%S") if rec[5] and hasattr(rec[5], "strftime") else rec[5],
+                            "check_out": rec[6].strftime("%H:%M:%S") if rec[6] and hasattr(rec[6], "strftime") else rec[6],
+                            "status": status,
+                            "working_minutes": minutes,
+                            "process": {
+                                "day_type": day_type,
+                                "label": label,
+                                "status": status,
+                                "check_in": str(rec[5])[:5] if rec[5] else None,
+                                "check_out": str(rec[6])[:5] if rec[6] else None,
+                                "working_minutes": minutes,
+                                "working_label": f"{minutes // 60}h {minutes % 60:02d}m" if minutes else "—",
+                                "flags": [],
+                            },
+                        }
+                    )
+            return Response({"rows": rows, "events": []})
 
     @action(detail=False, methods=["get", "put", "patch"], permission_classes=[IsAuthenticated])
     def settings(self, request):
