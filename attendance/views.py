@@ -2,7 +2,7 @@ import csv
 from datetime import datetime, timedelta
 from io import StringIO
 
-from django.db import DatabaseError
+from django.db import DatabaseError, connection, transaction
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import viewsets
@@ -86,18 +86,21 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     ordering_fields = ["date", "check_in"]
 
     def get_queryset(self):
-        if gps_schema_ready():
-            qs = Attendance.objects.select_related("user", "marked_by", "office")
-        else:
-            qs = Attendance.objects.defer(
-                "midday_at",
-                "late_minutes",
-                "early_checkout_minutes",
-                "working_minutes",
-                "is_late",
-                "missing_events",
-                "office",
-            ).select_related("user", "marked_by")
+        try:
+            if gps_schema_ready():
+                qs = Attendance.objects.select_related("user", "marked_by", "office")
+            else:
+                qs = Attendance.objects.defer(
+                    "midday_at",
+                    "late_minutes",
+                    "early_checkout_minutes",
+                    "working_minutes",
+                    "is_late",
+                    "missing_events",
+                    "office",
+                ).select_related("user", "marked_by")
+        except Exception:
+            qs = Attendance.objects.none()
         user = self.request.user
         if can_review_attendance(user):
             if user.role == User.Role.MANAGER and not user.is_admin:
@@ -121,60 +124,64 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         )
 
     def _event_or_error(self, request, event_type):
-        if not gps_schema_ready():
-            try:
-                return Response(legacy_punch(request.user, event_type))
-            except ValidationError as exc:
-                detail = exc.detail
-                if isinstance(detail, dict):
-                    return Response({"detail": str(detail.get("detail") or detail)}, status=400)
-                return Response({"detail": str(detail)}, status=400)
-        gps = _gps_payload(request)
-        try:
-            rec, event = mark_attendance_event(request, event_type, **gps)
-        except DatabaseError:
-            try:
-                return Response(legacy_punch(request.user, event_type))
-            except ValidationError as exc:
-                return Response({"detail": str(getattr(exc, "detail", exc))}, status=400)
-        except ValidationError as exc:
-            detail = exc.detail
+        def _err(exc):
+            detail = getattr(exc, "detail", exc)
             if isinstance(detail, dict):
-                payload = {}
-                for key, val in detail.items():
-                    if isinstance(val, (list, tuple)) and val:
-                        payload[key] = str(val[0])
-                    else:
-                        payload[key] = val if isinstance(val, (int, float, str, bool, type(None))) else str(val)
-                if "detail" not in payload:
-                    payload["detail"] = "Attendance could not be recorded."
-                return Response(payload, status=400)
+                msg = detail.get("detail") or detail
+                return str(msg[0] if isinstance(msg, (list, tuple)) and msg else msg)
             if isinstance(detail, (list, tuple)) and detail:
-                return Response({"detail": str(detail[0])}, status=400)
-            return Response({"detail": str(detail)}, status=400)
-        except Exception as exc:
-            return Response(
-                {"detail": f"Attendance could not be saved ({exc.__class__.__name__}). Try Check in again."},
-                status=400,
-            )
-        log_activity(request.user, event_type, "Attendance", rec.id, f"{event_type} {rec.date}")
+                return str(detail[0])
+            return str(detail)
+
+        # GPS must never abort the DB transaction used for the real punch.
         try:
-            return Response(
-                {
-                    "attendance": AttendanceSerializer(rec).data,
-                    "event": AttendanceEventSerializer(event).data,
-                }
-            )
+            connection.rollback()
         except Exception:
-            return Response(
-                {
-                    "id": rec.id,
-                    "date": rec.date.isoformat(),
-                    "check_in": rec.check_in.strftime("%H:%M:%S") if rec.check_in else None,
-                    "check_out": rec.check_out.strftime("%H:%M:%S") if rec.check_out else None,
-                    "status": rec.status,
-                }
-            )
+            pass
+
+        saved = None
+        if event_type in (AttendanceEvent.EventType.CHECK_IN, AttendanceEvent.EventType.CHECK_OUT, "check_in", "check_out"):
+            try:
+                saved = legacy_punch(request.user, event_type)
+            except ValidationError as exc:
+                return Response({"detail": _err(exc)}, status=400)
+            except Exception as exc:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+                return Response({"detail": f"Could not save attendance ({exc.__class__.__name__})."}, status=400)
+
+        try:
+            if gps_schema_ready():
+                with transaction.atomic():
+                    rec, event = mark_attendance_event(request, event_type, **_gps_payload(request))
+                try:
+                    log_activity(request.user, event_type, "Attendance", rec.id, f"{event_type} {rec.date}")
+                    return Response(
+                        {
+                            "attendance": AttendanceSerializer(rec).data,
+                            "event": AttendanceEventSerializer(event).data,
+                            **(saved or {}),
+                        }
+                    )
+                except Exception:
+                    return Response(saved or {"status": rec.status, "id": rec.id})
+        except ValidationError as exc:
+            if saved:
+                return Response(saved)
+            return Response({"detail": _err(exc)}, status=400)
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            if saved:
+                return Response(saved)
+
+        if saved:
+            return Response(saved)
+        return Response({"detail": "Attendance could not be recorded."}, status=400)
 
     @action(detail=False, methods=["post"])
     def check_in(self, request):
