@@ -81,7 +81,19 @@ class LeadFollowUpSerializer(serializers.ModelSerializer):
         read_only_fields = ("id", "created_by", "created_at", "completed_at")
 
 
+class DeferredDateTimeField(serializers.DateTimeField):
+    def get_attribute(self, instance):
+        deferred = set(getattr(instance, "get_deferred_fields", lambda: ())())
+        if self.field_name in deferred or (self.source and self.source in deferred):
+            return None
+        try:
+            return super().get_attribute(instance)
+        except Exception:
+            return None
+
+
 class LeadSerializer(serializers.ModelSerializer):
+    assigned_at = DeferredDateTimeField(read_only=True, allow_null=True, required=False)
     assigned_to_name = serializers.CharField(source="assigned_to.name", read_only=True)
     created_by_name = serializers.CharField(source="created_by.name", read_only=True)
     converted_dealer_name = serializers.CharField(source="converted_dealer.customer_name", read_only=True)

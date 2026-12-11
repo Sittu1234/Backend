@@ -3,7 +3,7 @@ import io
 import re
 from datetime import timedelta
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.db.models.functions import TruncDate
 from django.http import HttpResponse
@@ -58,6 +58,23 @@ CORE_KEYS = {f["key"] for f in COMMON_LEAD_FIELDS} | {
 }
 
 
+_COLUMN_CACHE = {}
+
+
+def table_has_column(table, column):
+    """True if the live DB has this column (avoids 500s before enterprise.0004 applies)."""
+    key = f"{table}.{column}"
+    if key in _COLUMN_CACHE:
+        return _COLUMN_CACHE[key]
+    try:
+        with connection.cursor() as cursor:
+            desc = connection.introspection.get_table_description(cursor, table)
+        _COLUMN_CACHE[key] = column in {c.name for c in desc}
+    except Exception:
+        _COLUMN_CACHE[key] = False
+    return _COLUMN_CACHE[key]
+
+
 def digits(value):
     return "".join(ch for ch in str(value or "") if ch.isdigit())
 
@@ -93,20 +110,24 @@ def record_assignment(
     lead.assigned_to_id = new_id
     if department is not None:
         lead.assigned_department = department
-    lead.assigned_at = now if new_id else None
-    fields = ["assigned_to", "assigned_at", "updated_at"]
+    fields = ["assigned_to", "updated_at"]
+    if table_has_column("enterprise_lead", "assigned_at"):
+        lead.assigned_at = now if new_id else None
+        fields.append("assigned_at")
     if department is not None:
         fields.append("assigned_department")
     lead.save(update_fields=fields)
-    return LeadAssignment.objects.create(
-        lead=lead,
-        previous_user_id=prev_id,
-        assigned_to_id=new_id,
-        department=department if department is not None else getattr(lead, "assigned_department", None),
-        remarks=(remarks or "")[:255],
-        source=source or LeadAssignment.Source.MANUAL,
-        assigned_by=assigned_by,
-    )
+    payload = {
+        "lead": lead,
+        "previous_user_id": prev_id,
+        "assigned_to_id": new_id,
+        "department": department if department is not None else getattr(lead, "assigned_department", None),
+        "remarks": (remarks or "")[:255],
+        "assigned_by": assigned_by,
+    }
+    if table_has_column("enterprise_leadassignment", "source"):
+        payload["source"] = source or LeadAssignment.Source.MANUAL
+    return LeadAssignment.objects.create(**payload)
 
 
 def apply_assignment_rules(lead, user=None):
@@ -391,6 +412,8 @@ class LeadViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = scoped_leads(self.request.user)
+        if not table_has_column("enterprise_lead", "assigned_at"):
+            qs = qs.defer("assigned_at")
         slug = self.request.query_params.get("category_slug")
         if slug:
             qs = qs.filter(category__slug=slug)
@@ -408,10 +431,21 @@ class LeadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(assigned_to__isnull=False)
         assigned_from = self.request.query_params.get("assigned_from")
         assigned_to_date = self.request.query_params.get("assigned_to_date")
-        if assigned_from:
-            qs = qs.filter(assigned_at__date__gte=assigned_from)
-        if assigned_to_date:
-            qs = qs.filter(assigned_at__date__lte=assigned_to_date)
+        assignment_user = self.request.query_params.get("assignment_user")
+        if assigned_from or assigned_to_date or assignment_user:
+            hist = LeadAssignment.objects.filter(lead_id__in=qs.values("id"))
+            if assigned_from:
+                hist = hist.filter(created_at__date__gte=assigned_from)
+            if assigned_to_date:
+                hist = hist.filter(created_at__date__lte=assigned_to_date)
+            if assignment_user:
+                hist = hist.filter(assigned_to_id=assignment_user)
+            qs = qs.filter(pk__in=hist.values("lead_id"))
+        elif table_has_column("enterprise_lead", "assigned_at"):
+            if assigned_from:
+                qs = qs.filter(assigned_at__date__gte=assigned_from)
+            if assigned_to_date:
+                qs = qs.filter(assigned_at__date__lte=assigned_to_date)
         return qs
 
     def perform_create(self, serializer):
@@ -1221,6 +1255,9 @@ class LeadViewSet(viewsets.ModelViewSet):
         if not (request.user.is_admin or request.user.is_manager or getattr(request.user, "is_md", False)):
             raise PermissionDenied("Only admin or manager can view assignment history.")
         qs = LeadAssignment.objects.select_related("assigned_to", "assigned_by", "previous_user", "lead", "lead__category")
+        has_source = table_has_column("enterprise_leadassignment", "source")
+        if not has_source:
+            qs = qs.defer("source")
         date_from = request.query_params.get("date_from")
         date_to = request.query_params.get("date_to")
         assigned_to = request.query_params.get("assigned_to")
@@ -1232,7 +1269,7 @@ class LeadViewSet(viewsets.ModelViewSet):
             qs = qs.filter(created_at__date__lte=date_to)
         if assigned_to:
             qs = qs.filter(assigned_to_id=assigned_to)
-        if source:
+        if source and has_source:
             qs = qs.filter(source=source)
         if category_slug:
             qs = qs.filter(lead__category__slug=category_slug)
@@ -1267,7 +1304,7 @@ class LeadViewSet(viewsets.ModelViewSet):
                 "assigned_to_id": a.assigned_to_id,
                 "assigned_by": a.assigned_by.name if a.assigned_by else "",
                 "previous": a.previous_user.name if a.previous_user else "",
-                "source": a.source,
+                "source": None if not has_source else a.source,
                 "assigned_at": timezone.localtime(a.created_at).isoformat(),
             }
             for a in qs.order_by("-created_at")[:80]

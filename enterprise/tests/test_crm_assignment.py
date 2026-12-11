@@ -171,3 +171,16 @@ class CrmAssignmentTests(APITestCase):
         self.assertEqual(assigned_count_for(self.sales_a, req, current), 1)
         req_old = FakeRequest(date_from="2020-01-01", date_to="2020-01-02")
         self.assertEqual(assigned_count_for(self.sales_a, req_old, current), 0)
+
+    def test_assignment_user_date_returns_those_leads(self):
+        lead = Lead.objects.create(company_name="Drill", contact_person="D", mobile="9666666666", created_by=self.admin)
+        self.client.force_authenticate(self.manager)
+        self.client.post("/api/erp/leads/bulk_assign/", {"lead_ids": [lead.id], "assigned_to": self.sales_a.id}, format="json")
+        today = timezone.localdate().isoformat()
+        res = self.client.get(
+            "/api/erp/leads/",
+            {"assignment_user": self.sales_a.id, "assigned_from": today, "assigned_to_date": today},
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        ids = [row["id"] for row in res.data["results"]]
+        self.assertIn(lead.id, ids)
