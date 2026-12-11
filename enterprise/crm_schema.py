@@ -35,49 +35,59 @@ COMMON_LEAD_FIELDS = [
 
 CATEGORY_SCHEMAS = {
     "scooter": [
+        {"key": "scooter_model", "label": "Scooter Model", "type": "text", "required": True},
+        {"key": "expected_quantity", "label": "Quantity", "type": "text", "required": True},
+        {"key": "investment_capacity", "label": "Investment Budget", "type": "text", "required": True},
+        {"key": "showroom_availability", "label": "Showroom Availability", "type": "select", "options": ["Yes", "No", "Planning"], "required": True},
         {"key": "customer_type", "label": "Dealer / Distributor / Retail Customer", "type": "select", "options": ["Dealer", "Distributor", "Retail Customer"]},
         {"key": "business_name", "label": "Business Name", "type": "text"},
-        {"key": "scooter_model", "label": "Interested Scooter Model", "type": "text"},
-        {"key": "expected_quantity", "label": "Expected Quantity", "type": "text"},
-        {"key": "investment_capacity", "label": "Investment Capacity", "type": "text"},
         {"key": "dealership_experience", "label": "Existing Dealership Experience", "type": "text"},
-        {"key": "showroom_availability", "label": "Shop / Showroom Availability", "type": "select", "options": ["Yes", "No", "Planning"]},
         {"key": "preferred_location", "label": "Preferred Location", "type": "text"},
         {"key": "monthly_sales_expectation", "label": "Monthly Sales Expectation", "type": "text"},
     ],
     "battery": [
+        {"key": "battery_type", "label": "Battery Type", "type": "text", "required": True},
+        {"key": "voltage", "label": "Voltage", "type": "text", "required": True},
+        {"key": "capacity_ah", "label": "Capacity (Ah)", "type": "text", "required": True},
+        {"key": "battery_application", "label": "Application", "type": "text", "required": True},
+        {"key": "oem_requirement", "label": "OEM Requirement", "type": "text", "required": True},
         {"key": "customer_type", "label": "Customer / Dealer / OEM / Distributor", "type": "select", "options": ["Customer", "Dealer", "OEM", "Distributor"]},
-        {"key": "battery_type", "label": "Battery Type", "type": "text"},
-        {"key": "voltage", "label": "Voltage", "type": "text"},
-        {"key": "capacity_ah", "label": "Capacity (Ah)", "type": "text"},
-        {"key": "battery_application", "label": "Battery Application", "type": "text"},
         {"key": "required_quantity", "label": "Required Quantity", "type": "text"},
         {"key": "monthly_requirement", "label": "Monthly Requirement", "type": "text"},
         {"key": "target_price", "label": "Target Price", "type": "text"},
         {"key": "technical_requirements", "label": "Technical Requirements", "type": "textarea"},
     ],
     "cell": [
+        {"key": "cell_chemistry", "label": "Cell Chemistry", "type": "text", "required": True},
+        {"key": "cell_capacity_mah", "label": "Capacity (mAh)", "type": "text", "required": True},
+        {"key": "cell_type", "label": "Cell Type", "type": "text", "required": True},
+        {"key": "required_quantity", "label": "Required Quantity", "type": "text", "required": True},
+        {"key": "application", "label": "Application", "type": "text", "required": True},
         {"key": "customer_type", "label": "Customer / Manufacturer / Wholesaler / Distributor", "type": "select", "options": ["Customer", "Manufacturer", "Wholesaler", "Distributor"]},
-        {"key": "cell_chemistry", "label": "Cell Chemistry", "type": "text"},
         {"key": "cell_model", "label": "Cell Model", "type": "text"},
-        {"key": "cell_capacity_mah", "label": "Cell Capacity (mAh)", "type": "text"},
         {"key": "cell_voltage", "label": "Cell Voltage", "type": "text"},
-        {"key": "required_quantity", "label": "Required Quantity", "type": "text"},
         {"key": "monthly_requirement", "label": "Monthly Requirement", "type": "text"},
-        {"key": "application", "label": "Application", "type": "text"},
         {"key": "target_price", "label": "Target Price", "type": "text"},
     ],
+    "spare_parts": [
+        {"key": "part_name", "label": "Part Name", "type": "text", "required": True},
+        {"key": "part_category", "label": "Part Category", "type": "text", "required": True},
+        {"key": "part_number", "label": "Part Number", "type": "text", "required": True},
+        {"key": "required_quantity", "label": "Required Quantity", "type": "text", "required": True},
+        {"key": "vehicle_compatibility", "label": "Vehicle Compatibility", "type": "text", "required": True},
+        {"key": "budget", "label": "Budget", "type": "text", "required": True},
+    ],
     "counselling": [
-        {"key": "student_name", "label": "Student Name", "type": "text"},
-        {"key": "parent_name", "label": "Parent / Guardian Name", "type": "text"},
+        {"key": "student_name", "label": "Student Name", "type": "text", "required": True},
+        {"key": "parent_name", "label": "Parent Name", "type": "text", "required": True},
+        {"key": "interested_course", "label": "Course Interested", "type": "text", "required": True},
+        {"key": "qualification", "label": "Qualification", "type": "text", "required": True},
+        {"key": "student_city", "label": "City", "type": "text", "required": True},
+        {"key": "academic_session", "label": "Admission Session", "type": "text", "required": True},
         {"key": "student_mobile", "label": "Student Mobile Number", "type": "text"},
         {"key": "parent_mobile", "label": "Parent Mobile Number", "type": "text"},
         {"key": "student_email", "label": "Email", "type": "text"},
         {"key": "student_state", "label": "State", "type": "text"},
-        {"key": "student_city", "label": "City", "type": "text"},
-        {"key": "qualification", "label": "Qualification", "type": "text"},
-        {"key": "interested_course", "label": "Interested Course", "type": "text"},
-        {"key": "academic_session", "label": "Academic Session", "type": "text"},
         {"key": "education_institute", "label": "Education Institute", "type": "text"},
         {"key": "counselling_requirement", "label": "Counselling Requirement", "type": "textarea"},
         {"key": "preferred_counselling_date", "label": "Preferred Counselling Date", "type": "date"},
@@ -87,16 +97,25 @@ CATEGORY_SCHEMAS = {
 CATEGORIES = [
     ("scooter", "Scooter", "EV scooter dealership and retail enquiries"),
     ("battery", "Battery", "Battery OEM, dealer and customer enquiries"),
-    ("cell", "Cell", "Cell manufacturer, wholesaler and distributor enquiries"),
+    ("cell", "Cells", "Cell manufacturer, wholesaler and distributor enquiries"),
+    ("spare_parts", "Spare Parts", "Spare parts and accessories enquiries"),
     ("counselling", "Counselling", "Education counselling and admission enquiries"),
 ]
 
-TEAMS = [
-    ("scooter", "Scooter Sales Team", "scooter-sales"),
-    ("battery", "Battery Sales Team", "battery-sales"),
-    ("cell", "Cell Sales Team", "cell-sales"),
-    ("counselling", "Counselling Team", "counselling-team"),
-]
+PRODUCT_SLUGS = [slug for slug, _n, _d in CATEGORIES]
+
+
+def required_schema_fields(slug):
+    return [f for f in CATEGORY_SCHEMAS.get(slug) or [] if f.get("required")]
+
+
+def missing_required_category_fields(slug, data):
+    data = data or {}
+    missing = []
+    for f in required_schema_fields(slug):
+        if not str(data.get(f["key"]) or "").strip():
+            missing.append(f["label"])
+    return missing
 
 
 def seed_crm():
@@ -120,9 +139,22 @@ def seed_crm():
             code=code,
             defaults={"name": name, "is_active": True, "sort_order": i},
         )
-    for slug, team_name, code in TEAMS:
-        Department.objects.update_or_create(
-            name=team_name,
-            defaults={"code": code, "category": cats[slug], "is_active": True, "description": team_name},
+    from django.db.models import Q
+
+    dept = Department.objects.filter(Q(code="sales-team") | Q(name="Sales Team")).first()
+    if dept:
+        dept.code = "sales-team"
+        dept.name = "Sales Team"
+        dept.category = None
+        dept.is_active = True
+        dept.description = "Shared sales team for all product categories"
+        dept.save()
+    else:
+        Department.objects.create(
+            code="sales-team",
+            name="Sales Team",
+            category=None,
+            is_active=True,
+            description="Shared sales team for all product categories",
         )
     return cats

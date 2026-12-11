@@ -146,6 +146,8 @@ def _working_status(check_in, check_out, half_day_hours=4):
 
 def record_punch(user, event_type):
     """Single write to attendance_attendance (check-in / check-out / midday)."""
+    if not user or not getattr(user, "is_authenticated", False) or not getattr(user, "is_internal", False):
+        raise ValidationError({"detail": "Only internal employees can mark attendance."})
     event_type = str(event_type or "").strip()
     now = now_local()
     day = now.date()

@@ -32,6 +32,7 @@ from .serializers import (
     AttendanceSettingsSerializer,
     OfficeLocationSerializer,
 )
+from .productivity import build_daily_productivity, productivity_excel_response
 from .services import (
     apply_correction,
     attendance_process,
@@ -43,6 +44,7 @@ from .services import (
     refresh_day,
     staff_queryset,
     today as today_date,
+    _working_status,
 )
 
 
@@ -103,7 +105,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ("create", "update", "partial_update", "destroy", "mark"):
             return [CanConfigureAttendance()]
-        return [IsAuthenticated()]
+        if self.action in ("check_in", "check_out", "midday"):
+            return [IsInternalUser()]
+        return [IsInternalUser()]
 
     def perform_create(self, serializer):
         rec = serializer.save(marked_by=self.request.user)
@@ -196,85 +200,177 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             empty["attendance"] = att
             return Response(empty)
 
+    @action(detail=False, methods=["get"])
+    def daily_productivity(self, request):
+        payload = build_daily_productivity(
+            request.user,
+            date_from=request.query_params.get("date_from") or "",
+            date_to=request.query_params.get("date_to") or "",
+            employee_id=request.query_params.get("employee_id") or None,
+            department=request.query_params.get("department") or "",
+        )
+        fmt = (request.query_params.get("export") or "").lower()
+        if fmt in ("xlsx", "excel"):
+            return productivity_excel_response(payload)
+        return Response(payload)
+
     @action(detail=False, methods=["get"], permission_classes=[CanReviewAttendance])
     def roster(self, request):
+        from types import SimpleNamespace
+
+        def _clock(value):
+            if not value:
+                return None
+            if hasattr(value, "strftime"):
+                return value.strftime("%H:%M:%S")
+            return str(value)[:8]
+
         raw = request.query_params.get("date") or _today().isoformat()
         try:
-            day = datetime.strptime(raw, "%Y-%m-%d").date()
+            day = datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
         except ValueError:
             day = _today()
-        staff = staff_queryset(request.user).order_by("name")
-        try:
-            staff = staff.select_related("hr_profile__department")
-        except Exception:
-            pass
-        department = request.query_params.get("department")
         role = request.query_params.get("role")
         status_f = request.query_params.get("status")
-        office_id = request.query_params.get("office")
         employee = request.query_params.get("employee")
-        if department:
-            staff = staff.filter(hr_profile__department_id=department)
-        if role:
-            staff = staff.filter(role=role)
-        if employee:
-            staff = staff.filter(pk=employee)
-        records = {
-            r.user_id: r
-            for r in Attendance.objects.filter(date=day, user__in=staff).select_related("user", "marked_by", "office")
-        }
-        events = AttendanceEvent.objects.filter(date=day, user__in=staff)
+        try:
+            staff_qs = staff_queryset(request.user).order_by("name")
+            if role:
+                staff_qs = staff_qs.filter(role=role)
+            if employee:
+                staff_qs = staff_qs.filter(pk=employee)
+            staff = list(staff_qs)
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            staff = list(User.objects.filter(is_active=True).exclude(role=User.Role.DEALER).order_by("name"))
+
+        records = {}
+        try:
+            qs = Attendance.objects.filter(date=day, user_id__in=[u.id for u in staff])
+            if gps_schema_ready():
+                qs = qs.select_related("user", "marked_by", "office")
+            else:
+                qs = qs.only("id", "user", "date", "check_in", "check_out", "status", "notes", "marked_by")
+            for r in qs:
+                records[r.user_id] = r
+        except Exception:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            try:
+                with connection.cursor() as c:
+                    c.execute(
+                        "SELECT id, user_id, check_in, check_out, status FROM attendance_attendance WHERE date = %s",
+                        [day],
+                    )
+                    for rec_id, user_id, cin, cout, st in c.fetchall():
+                        records[user_id] = SimpleNamespace(
+                            id=rec_id,
+                            user_id=user_id,
+                            check_in=cin,
+                            check_out=cout,
+                            midday_at=None,
+                            status=st or "unmarked",
+                            notes="",
+                            working_minutes=0,
+                            is_late=False,
+                            late_minutes=0,
+                            early_checkout_minutes=0,
+                            missing_events="",
+                            marked_by=None,
+                            office=None,
+                        )
+            except Exception:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+
         by_user = {}
-        for e in events:
-            by_user.setdefault(e.user_id, {})[e.event_type] = e
+        if gps_schema_ready():
+            try:
+                for e in AttendanceEvent.objects.filter(date=day, user_id__in=[u.id for u in staff]):
+                    by_user.setdefault(e.user_id, {})[e.event_type] = e
+            except Exception:
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+
         rows = []
         for u in staff:
             rec = records.get(u.id)
             ev = by_user.get(u.id, {})
-            cin = ev.get(AttendanceEvent.EventType.CHECK_IN)
-            mid = ev.get(AttendanceEvent.EventType.MIDDAY)
-            cout = ev.get(AttendanceEvent.EventType.CHECK_OUT)
-            status = rec.status if rec else "unmarked"
-            if office_id and rec and str(rec.office_id) != str(office_id):
-                continue
+            cin = ev.get("check_in")
+            mid = ev.get("midday")
+            cout = ev.get("check_out")
+            status = getattr(rec, "status", None) or "unmarked"
             if status_f and status != status_f:
                 continue
             dept = ""
             try:
-                dept = u.hr_profile.department.name if u.hr_profile and u.hr_profile.department else ""
+                dept = u.hr_profile.department.name if getattr(u, "hr_profile", None) and u.hr_profile.department else ""
             except Exception:
                 dept = ""
-            gps_bits = [e.gps_status for e in ev.values()]
+            check_in = _clock(getattr(rec, "check_in", None))
+            check_out = _clock(getattr(rec, "check_out", None))
+            midday_at = _clock(getattr(rec, "midday_at", None))
+            mins, hour_status = _working_status(check_in, check_out)
+            if rec and not getattr(rec, "working_minutes", None) and mins:
+                rec.working_minutes = mins
+                if hour_status == "half_day" and status == "present":
+                    status = "half_day"
+            try:
+                process = attendance_process(rec) if rec else attendance_process(None)
+            except Exception:
+                process = {
+                    "day_type": "half_day" if status == "half_day" else ("full_day" if check_in and check_out else ("in_progress" if check_in else "unmarked")),
+                    "label": status.replace("_", " "),
+                    "working_label": f"{(mins or 0) // 60}h {(mins or 0) % 60:02d}m" if mins else "—",
+                    "flags": [],
+                }
+            gps_bits = [getattr(e, "gps_status", "") for e in ev.values()]
             gps_status = "ok" if gps_bits and all(g == "ok" for g in gps_bits) else (gps_bits[0] if gps_bits else "")
             if any(getattr(e, "flagged", False) for e in ev.values()):
                 gps_status = "suspect"
+            morning = midday = evening = None
+            try:
+                morning = AttendanceEventSerializer(cin).data if cin else None
+                midday = AttendanceEventSerializer(mid).data if mid else None
+                evening = AttendanceEventSerializer(cout).data if cout else None
+            except Exception:
+                pass
             rows.append(
                 {
                     "user": u.id,
                     "user_name": u.name,
-                    "employee_id": u.employee_id,
+                    "employee_id": getattr(u, "employee_id", "") or "",
                     "user_role": u.role,
                     "department": dept,
-                    "mobile": u.mobile,
+                    "mobile": getattr(u, "mobile", "") or "",
                     "date": day.isoformat(),
-                    "id": rec.id if rec else None,
-                    "check_in": rec.check_in.strftime("%H:%M:%S") if rec and rec.check_in else None,
-                    "midday_at": rec.midday_at.strftime("%H:%M:%S") if rec and getattr(rec, "midday_at", None) else None,
-                    "check_out": rec.check_out.strftime("%H:%M:%S") if rec and rec.check_out else None,
-                    "morning_event": AttendanceEventSerializer(cin).data if cin else None,
-                    "midday_event": AttendanceEventSerializer(mid).data if mid else None,
-                    "evening_event": AttendanceEventSerializer(cout).data if cout else None,
-                    "working_minutes": rec.working_minutes if rec else 0,
-                    "is_late": rec.is_late if rec else False,
-                    "late_minutes": rec.late_minutes if rec else 0,
-                    "missing_events": rec.missing_events if rec else "check_in,midday,check_out",
+                    "id": getattr(rec, "id", None),
+                    "check_in": check_in,
+                    "midday_at": midday_at,
+                    "check_out": check_out,
+                    "morning_event": morning,
+                    "midday_event": midday,
+                    "evening_event": evening,
+                    "working_minutes": getattr(rec, "working_minutes", None) or mins or 0,
+                    "is_late": bool(getattr(rec, "is_late", False)),
+                    "late_minutes": getattr(rec, "late_minutes", 0) or 0,
+                    "missing_events": getattr(rec, "missing_events", "") or "",
                     "gps_status": gps_status,
                     "status": status,
-                    "process": attendance_process(rec) if rec else attendance_process(None),
-                    "early_checkout_minutes": rec.early_checkout_minutes if rec else 0,
-                    "notes": rec.notes if rec else "",
-                    "marked_by_name": rec.marked_by.name if rec and rec.marked_by else "",
-                    "office_name": rec.office.name if rec and rec.office else "",
+                    "process": process,
+                    "early_checkout_minutes": getattr(rec, "early_checkout_minutes", 0) or 0,
+                    "notes": getattr(rec, "notes", "") or "",
+                    "marked_by_name": getattr(getattr(rec, "marked_by", None), "name", "") if rec else "",
+                    "office_name": getattr(getattr(rec, "office", None), "name", "") if rec else "",
                 }
             )
         counts = {
@@ -292,6 +388,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             "in_progress": 0,
             "early": 0,
             "total": len(rows),
+            "outside_attempts": 0,
         }
         for row in rows:
             key = row["status"] if row["status"] in counts else "unmarked"
@@ -305,15 +402,6 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 counts["late"] += 1
             if row.get("early_checkout_minutes"):
                 counts["early"] += 1
-            if row.get("missing_events"):
-                counts["missing"] += 1
-            for evk in ("morning_event", "midday_event", "evening_event"):
-                ev = row.get(evk)
-                if ev and ev.get("gps_status") == "outside":
-                    counts["outside"] += 1
-                    break
-        attempts = AttendancePunchAttempt.objects.filter(date=day, reason="geofence").count()
-        counts["outside_attempts"] = attempts
         return Response({"date": day.isoformat(), "counts": counts, "rows": rows})
 
     @action(detail=False, methods=["post"], permission_classes=[CanConfigureAttendance])
@@ -504,8 +592,8 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     )
             return Response({"rows": rows, "events": []})
 
-    @action(detail=False, methods=["get", "put", "patch"], permission_classes=[IsAuthenticated])
-    def settings(self, request):
+    @action(detail=False, methods=["get", "put", "patch"], url_path="settings", permission_classes=[IsAuthenticated])
+    def attendance_settings(self, request):
         try:
             obj = AttendanceSettings.load()
         except Exception:

@@ -47,6 +47,10 @@ class CompanySettings(models.Model):
             "dated {pi_date} for INR {grand_total} is ready. Valid till {valid_till}."
         ),
     )
+    kpi_weight_leads = models.PositiveSmallIntegerField(default=25)
+    kpi_weight_calls = models.PositiveSmallIntegerField(default=25)
+    kpi_weight_followups = models.PositiveSmallIntegerField(default=25)
+    kpi_weight_revenue = models.PositiveSmallIntegerField(default=25)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

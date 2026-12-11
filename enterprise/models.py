@@ -77,6 +77,7 @@ class Lead(TimeStamped):
     assigned_to = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="leads"
     )
+    assigned_at = models.DateTimeField(null=True, blank=True, db_index=True)
     notes = models.TextField(blank=True)
     category_data = models.JSONField(default=dict, blank=True)
     next_follow_up = models.DateTimeField(null=True, blank=True, db_index=True)
@@ -795,6 +796,13 @@ class Campaign(TimeStamped):
 
 
 class LeadAssignment(TimeStamped):
+    class Source(models.TextChoices):
+        MANUAL = "manual", "Manual / reassignment"
+        SELF = "self", "Self-assignment on create"
+        BULK = "bulk", "Bulk assignment"
+        IMPORT = "import", "Excel / bulk import"
+        AUTO_RULE = "auto_rule", "Automatic assignment rule"
+
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="assignments")
     previous_user = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="lead_unassignments"
@@ -804,6 +812,7 @@ class LeadAssignment(TimeStamped):
     )
     department = models.ForeignKey(Department, null=True, blank=True, on_delete=models.SET_NULL)
     remarks = models.CharField(max_length=255, blank=True)
+    source = models.CharField(max_length=20, choices=Source.choices, default=Source.MANUAL, db_index=True)
     assigned_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="lead_assignment_actions"
     )
@@ -988,14 +997,18 @@ class LeadCall(TimeStamped):
 class SalesTarget(TimeStamped):
     employee = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="sales_targets")
     month = models.DateField(help_text="First day of the month")
+    period_start = models.DateField(null=True, blank=True)
+    period_end = models.DateField(null=True, blank=True)
     category = models.ForeignKey(BusinessCategory, null=True, blank=True, on_delete=models.SET_NULL)
     lead_target = models.PositiveIntegerField(default=0)
+    call_target = models.PositiveIntegerField(default=0, help_text="Monthly total calls target")
     daily_call_target = models.PositiveIntegerField(default=0)
     connected_call_target = models.PositiveIntegerField(default=0)
     hot_lead_target = models.PositiveIntegerField(default=0)
     followup_target = models.PositiveIntegerField(default=0)
     conversion_target = models.PositiveIntegerField(default=0)
     revenue_target = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    collection_target = models.DecimalField(max_digits=14, decimal_places=2, default=0)
     hot_lead_sla_hours = models.PositiveIntegerField(default=24)
 
     class Meta:

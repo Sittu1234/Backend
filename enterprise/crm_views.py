@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import Count, Q
+from django.db.models.functions import TruncDate
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -21,7 +22,7 @@ from accounts.permissions import CanManageLeads, IsAdmin, IsInternalUser
 from activity.utils import log_activity
 from customers.models import Customer
 
-from .crm_schema import COMMON_LEAD_FIELDS, seed_crm
+from .crm_schema import COMMON_LEAD_FIELDS, missing_required_category_fields, seed_crm
 from .models import (
     BusinessCategory,
     Campaign,
@@ -70,9 +71,47 @@ def log_activity_row(lead, kind, title, body="", user=None):
     LeadActivity.objects.create(lead=lead, kind=kind, title=title, body=body, created_by=user)
 
 
-def apply_assignment_rules(lead):
+def record_assignment(
+    lead,
+    *,
+    assigned_to,
+    assigned_by=None,
+    previous_user=None,
+    department=None,
+    remarks="",
+    source=None,
+):
+    """Write LeadAssignment + assigned_at. No-op if assignee did not change."""
+    new_id = getattr(assigned_to, "pk", assigned_to) if assigned_to else None
+    prev_id = getattr(previous_user, "pk", previous_user) if previous_user else None
+    if new_id == prev_id:
+        return None
+    last = LeadAssignment.objects.filter(lead=lead).order_by("-created_at", "-id").first()
+    if last and last.assigned_to_id == new_id and last.previous_user_id == prev_id:
+        return last
+    now = timezone.now()
+    lead.assigned_to_id = new_id
+    if department is not None:
+        lead.assigned_department = department
+    lead.assigned_at = now if new_id else None
+    fields = ["assigned_to", "assigned_at", "updated_at"]
+    if department is not None:
+        fields.append("assigned_department")
+    lead.save(update_fields=fields)
+    return LeadAssignment.objects.create(
+        lead=lead,
+        previous_user_id=prev_id,
+        assigned_to_id=new_id,
+        department=department if department is not None else getattr(lead, "assigned_department", None),
+        remarks=(remarks or "")[:255],
+        source=source or LeadAssignment.Source.MANUAL,
+        assigned_by=assigned_by,
+    )
+
+
+def apply_assignment_rules(lead, user=None):
     if lead.assigned_to_id:
-        return
+        return False
     rules = LeadAssignmentRule.objects.filter(is_active=True).select_related("assigned_to", "department")
     for rule in rules:
         if rule.category_id and rule.category_id != lead.category_id:
@@ -81,10 +120,19 @@ def apply_assignment_rules(lead):
             continue
         if rule.city and rule.city.lower() != (lead.city or "").lower():
             continue
-        lead.assigned_to = rule.assigned_to
-        lead.assigned_department = rule.department or lead.assigned_department
-        lead.save(update_fields=["assigned_to", "assigned_department"])
-        return
+        if not rule.assigned_to_id:
+            continue
+        record_assignment(
+            lead,
+            assigned_to=rule.assigned_to,
+            assigned_by=user,
+            previous_user=None,
+            department=rule.department,
+            remarks=f"Rule: {rule.name}",
+            source=LeadAssignment.Source.AUTO_RULE,
+        )
+        return True
+    return False
 
 
 def scoped_leads(user):
@@ -106,6 +154,36 @@ def scoped_leads(user):
     if user.is_sales:
         return qs.filter(Q(assigned_to=user) | Q(created_by=user))
     return qs.none()
+
+
+def can_assign_leads(user):
+    return bool(user and user.is_authenticated and (user.is_admin or user.is_manager))
+
+
+def assert_lead_in_scope(user, lead):
+    if lead is None or not scoped_leads(user).filter(pk=getattr(lead, "pk", lead)).exists():
+        raise PermissionDenied("You do not have access to this lead.")
+
+
+def status_kpis(cqs):
+    today = timezone.localdate()
+    total = cqs.count()
+    won = cqs.filter(status=Lead.Status.WON).count()
+    followups = cqs.filter(
+        next_follow_up__date__lte=today,
+        status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
+    ).count()
+    return {
+        "total": total,
+        "new": cqs.filter(status=Lead.Status.NEW).count(),
+        "contacted": cqs.filter(status=Lead.Status.CONTACTED).count(),
+        "interested": cqs.filter(status=Lead.Status.INTERESTED).count(),
+        "followups": followups,
+        "won": won,
+        "converted": won,
+        "lost": cqs.filter(status=Lead.Status.LOST).count(),
+        "conversion_rate": round((won / total) * 100, 1) if total else 0,
+    }
 
 
 def category_schema(category):
@@ -325,17 +403,47 @@ class LeadViewSet(viewsets.ModelViewSet):
         unassigned = self.request.query_params.get("unassigned")
         if unassigned in ("1", "true"):
             qs = qs.filter(assigned_to__isnull=True)
+        assigned = self.request.query_params.get("assigned")
+        if assigned in ("1", "true"):
+            qs = qs.filter(assigned_to__isnull=False)
+        assigned_from = self.request.query_params.get("assigned_from")
+        assigned_to_date = self.request.query_params.get("assigned_to_date")
+        if assigned_from:
+            qs = qs.filter(assigned_at__date__gte=assigned_from)
+        if assigned_to_date:
+            qs = qs.filter(assigned_at__date__lte=assigned_to_date)
         return qs
 
     def perform_create(self, serializer):
         user = self.request.user
         extra = {"created_by": user}
+        category = serializer.validated_data.get("category")
+        data = serializer.validated_data.get("category_data") or {}
+        if category:
+            missing = missing_required_category_fields(category.slug, data)
+            if missing:
+                raise ValidationError({"category_data": f"Required: {', '.join(missing)}"})
+        requested = serializer.validated_data.get("assigned_to")
+        if not can_assign_leads(user):
+            req_id = getattr(requested, "pk", requested)
+            if requested and req_id != user.pk:
+                raise PermissionDenied("Only admin or manager can assign leads.")
         if user.is_sales and not serializer.validated_data.get("assigned_to"):
             extra["assigned_to"] = user
         if user.is_digital_marketing:
             extra.setdefault("assigned_to", None)
         lead = serializer.save(**extra)
-        apply_assignment_rules(lead)
+        if lead.assigned_to_id:
+            src = LeadAssignment.Source.SELF if user.is_sales and lead.assigned_to_id == user.id else LeadAssignment.Source.MANUAL
+            record_assignment(
+                lead,
+                assigned_to=lead.assigned_to,
+                assigned_by=user,
+                previous_user=None,
+                source=src,
+            )
+        else:
+            apply_assignment_rules(lead, user)
         lead.priority_score = score_lead(lead)
         lead.save(update_fields=["priority_score"])
         # Same mobile + same category is flagged in duplicate_check; create still allowed
@@ -355,6 +463,20 @@ class LeadViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Converted records cannot be modified.")
         old_status = previous.status
         old_assignee = previous.assigned_to_id
+        if "assigned_to" in serializer.validated_data:
+            new_assignee = serializer.validated_data.get("assigned_to")
+            new_id = getattr(new_assignee, "pk", new_assignee)
+            if new_id != old_assignee and not can_assign_leads(user):
+                raise PermissionDenied("Only admin or manager can assign leads.")
+        if "category_data" in serializer.validated_data or "category" in serializer.validated_data:
+            cat = serializer.validated_data.get("category") or previous.category
+            data = serializer.validated_data.get("category_data")
+            if data is None:
+                data = previous.category_data or {}
+            if cat:
+                missing = missing_required_category_fields(cat.slug, data)
+                if missing:
+                    raise ValidationError({"category_data": f"Required: {', '.join(missing)}"})
         new_status = serializer.validated_data.get("status", old_status)
         if new_status == Lead.Status.LOST and not (serializer.validated_data.get("lost_reason") or previous.lost_reason):
             raise ValidationError({"lost_reason": "Lost reason is required."})
@@ -365,12 +487,12 @@ class LeadViewSet(viewsets.ModelViewSet):
             )
             log_activity_row(lead, LeadActivity.Kind.STATUS, f"Status {old_status} → {lead.status}", user=user)
         if old_assignee != lead.assigned_to_id:
-            LeadAssignment.objects.create(
-                lead=lead,
-                previous_user_id=old_assignee,
+            record_assignment(
+                lead,
                 assigned_to=lead.assigned_to,
-                department=lead.assigned_department,
                 assigned_by=user,
+                previous_user=old_assignee,
+                source=LeadAssignment.Source.MANUAL,
             )
             if lead.assigned_to:
                 notify(lead.assigned_to, "assign", f"Lead reassigned {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
@@ -576,9 +698,6 @@ class LeadViewSet(viewsets.ModelViewSet):
         week = today - timedelta(days=7)
         month = today.replace(day=1)
 
-        def count_status(*st):
-            return qs.filter(status__in=st).count() if st else qs.count()
-
         by_category = list(qs.values("category__name", "category__slug").annotate(count=Count("id")).order_by("-count"))
         by_source = list(qs.values("source").annotate(count=Count("id")).order_by("-count"))
         by_campaign = list(
@@ -614,31 +733,43 @@ class LeadViewSet(viewsets.ModelViewSet):
                     "count": qs.filter(created_at__year=yy, created_at__month=mm).count(),
                 }
             )
-        total = qs.count()
-        converted = count_status(Lead.Status.WON)
+        overall = status_kpis(qs)
+        category_kpis = []
+        for cat in BusinessCategory.objects.filter(is_active=True).order_by("sort_order", "id"):
+            row = status_kpis(qs.filter(category=cat))
+            row["slug"] = cat.slug
+            row["name"] = cat.name
+            category_kpis.append(row)
+        source_kpis = []
+        for row in by_source:
+            src = row["source"]
+            sk = status_kpis(qs.filter(source=src))
+            sk["source"] = src
+            source_kpis.append(sk)
         return Response(
             {
-                "total": total,
-                "new": count_status(Lead.Status.NEW),
-                "contacted": count_status(Lead.Status.CONTACTED),
-                "interested": count_status(Lead.Status.INTERESTED),
+                "total": overall["total"],
+                "new": overall["new"],
+                "contacted": overall["contacted"],
+                "interested": overall["interested"],
                 "hot": qs.filter(heat="hot").count(),
-                "followups_due": qs.filter(
-                    next_follow_up__date__lte=today,
-                    status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
-                ).count(),
+                "followups_due": overall["followups"],
+                "followups": overall["followups"],
                 "followups_overdue": qs.filter(
                     next_follow_up__date__lt=today,
                     status__in=["new", "contacted", "follow_up", "interested", "negotiation"],
                 ).count(),
-                "converted": converted,
-                "lost": count_status(Lead.Status.LOST),
+                "converted": overall["converted"],
+                "won": overall["won"],
+                "lost": overall["lost"],
                 "today": qs.filter(created_at__date=today).count(),
                 "week": qs.filter(created_at__date__gte=week).count(),
                 "month": qs.filter(created_at__date__gte=month).count(),
-                "conversion_rate": round((converted / total) * 100, 1) if total else 0,
+                "conversion_rate": overall["conversion_rate"],
                 "by_category": by_category,
+                "category_kpis": category_kpis,
                 "by_source": by_source,
+                "source_kpis": source_kpis,
                 "by_campaign": by_campaign,
                 "sales_performance": sales_perf,
                 "marketing_performance": mkt_perf,
@@ -754,8 +885,12 @@ class LeadViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def import_template(self, request):
         seed_crm()
-        slug = request.query_params.get("category") or "scooter"
+        slug = (request.query_params.get("category") or "").strip()
+        if not slug:
+            raise ValidationError("Select a product category to download the template.")
         cat = BusinessCategory.objects.filter(slug=slug).first()
+        if not cat:
+            raise ValidationError("Unknown product category.")
         headers = [f["label"] for f in COMMON_LEAD_FIELDS]
         if cat:
             headers += [f["label"] for f in category_schema(cat)]
@@ -836,7 +971,16 @@ class LeadViewSet(viewsets.ModelViewSet):
             )
             lead.priority_score = score_lead(lead)
             lead.save()
-            apply_assignment_rules(lead)
+            if assigned:
+                record_assignment(
+                    lead,
+                    assigned_to=assigned,
+                    assigned_by=user,
+                    previous_user=None,
+                    source=LeadAssignment.Source.IMPORT,
+                )
+            else:
+                apply_assignment_rules(lead, user)
             log_activity_row(lead, LeadActivity.Kind.CREATED, "Lead created from bulk table", user=user)
             created.append({"row": i, "id": lead.id, "lead_number": lead.lead_number})
         return Response({"created": len(created), "failed": failed, "leads": created})
@@ -874,6 +1018,8 @@ class LeadViewSet(viewsets.ModelViewSet):
             mapping = json.loads(mapping or "{}")
         mapping = mapping or {}
         category = BusinessCategory.objects.filter(pk=category_id).first() if category_id else None
+        if not category:
+            raise ValidationError("Select a product category. Imports are not defaulted to Scooter.")
         campaign = Campaign.objects.filter(pk=campaign_id).first() if campaign_id else None
         if campaign and not campaign_name:
             campaign_name = campaign.name
@@ -910,13 +1056,14 @@ class LeadViewSet(viewsets.ModelViewSet):
                 key = map_col(header)
                 if key:
                     payload[key] = "" if value is None else str(value).strip()
-            status, error = _validate_import_row(payload)
+            status, error = _validate_import_row(payload, category)
             mobile = valid_mobile(payload.get("mobile"))
             existing = None
             if mobile:
-                existing = Lead.objects.filter(mobile=mobile, is_deleted=False).first()
+                existing_qs = Lead.objects.filter(mobile=mobile, is_deleted=False, category=category)
+                existing = existing_qs.first()
                 if existing and status == "valid":
-                    status, error = "duplicate", f"Mobile already exists on {existing.lead_number}"
+                    status, error = "duplicate", f"Mobile already exists on {existing.lead_number} for {category.name}"
             row = LeadImportRow.objects.create(
                 batch=batch,
                 row_number=idx,
@@ -963,9 +1110,15 @@ class LeadViewSet(viewsets.ModelViewSet):
                             continue
                         if mode == LeadImportBatch.DuplicateMode.UPDATE and row.lead:
                             _apply_payload(row.lead, payload, batch)
-                            if assignee:
-                                row.lead.assigned_to = assignee
                             row.lead.save()
+                            if assignee:
+                                record_assignment(
+                                    row.lead,
+                                    assigned_to=assignee,
+                                    assigned_by=user,
+                                    previous_user=row.lead.assigned_to,
+                                    source=LeadAssignment.Source.IMPORT,
+                                )
                             row.status = LeadImportRow.Status.UPDATED
                             row.save(update_fields=["status"])
                             dup += 1
@@ -978,12 +1131,20 @@ class LeadViewSet(viewsets.ModelViewSet):
                         campaign_name=batch.campaign_name or payload.get("campaign_name") or "",
                         import_batch=batch,
                         import_row_number=row.row_number,
-                        assigned_to=assignee,
                     )
                     _apply_payload(lead, payload, batch)
                     lead.priority_score = score_lead(lead)
                     lead.save()
-                    apply_assignment_rules(lead)
+                    if assignee:
+                        record_assignment(
+                            lead,
+                            assigned_to=assignee,
+                            assigned_by=user,
+                            previous_user=None,
+                            source=LeadAssignment.Source.IMPORT,
+                        )
+                    else:
+                        apply_assignment_rules(lead, user)
                     log_activity_row(lead, LeadActivity.Kind.IMPORT, f"Imported from {batch.batch_number}", user=user)
                     row.lead = lead
                     row.status = LeadImportRow.Status.IMPORTED
@@ -1010,24 +1171,155 @@ class LeadViewSet(viewsets.ModelViewSet):
         if not (request.user.is_admin or request.user.is_manager):
             raise PermissionDenied("Only admin or sales manager can assign leads.")
         ids = request.data.get("lead_ids") or []
-        assigned_to = User.objects.filter(pk=request.data.get("assigned_to")).first()
+        try:
+            assignee_id = int(request.data.get("assigned_to") or 0)
+        except (TypeError, ValueError):
+            assignee_id = 0
+        assigned_to = User.objects.filter(pk=assignee_id).first()
         dept = Department.objects.filter(pk=request.data.get("department")).first() if request.data.get("department") else None
         if not assigned_to:
             raise ValidationError("Select a sales executive.")
-        qs = self.get_queryset().filter(id__in=ids)
+        if not ids:
+            raise ValidationError("Select at least one lead.")
+        allowed = list(self.get_queryset().filter(id__in=ids).values_list("pk", flat=True))
         count = 0
-        for lead in qs:
-            prev = lead.assigned_to
-            lead.assigned_to = assigned_to
-            if dept:
-                lead.assigned_department = dept
-            lead.save(update_fields=["assigned_to", "assigned_department"])
-            LeadAssignment.objects.create(
-                lead=lead, previous_user=prev, assigned_to=assigned_to, department=dept, assigned_by=request.user, remarks=request.data.get("remarks") or ""
-            )
-            notify(assigned_to, "assign", f"Lead assigned {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
-            count += 1
-        return Response({"assigned": count})
+        with transaction.atomic():
+            for lead in Lead.objects.select_for_update().filter(pk__in=allowed):
+                prev = lead.assigned_to
+                rec = record_assignment(
+                    lead,
+                    assigned_to=assigned_to,
+                    assigned_by=request.user,
+                    previous_user=prev,
+                    department=dept,
+                    remarks=request.data.get("remarks") or "",
+                    source=LeadAssignment.Source.BULK,
+                )
+                if not rec:
+                    continue
+                log_activity_row(
+                    lead,
+                    LeadActivity.Kind.ASSIGNED,
+                    f"Assigned to {assigned_to.name}",
+                    f"By {request.user.name}",
+                    user=request.user,
+                )
+                notify(assigned_to, "assign", f"Lead assigned {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
+                count += 1
+        return Response(
+            {
+                "assigned": count,
+                "assigned_to": assigned_to.name,
+                "assigned_to_id": assigned_to.id,
+                "date": timezone.localdate().isoformat(),
+            }
+        )
+
+    @action(detail=False, methods=["get"])
+    def assignment_log(self, request):
+        """Who got how many leads, on which date, assigned by whom."""
+        if not (request.user.is_admin or request.user.is_manager or getattr(request.user, "is_md", False)):
+            raise PermissionDenied("Only admin or manager can view assignment history.")
+        qs = LeadAssignment.objects.select_related("assigned_to", "assigned_by", "previous_user", "lead", "lead__category")
+        date_from = request.query_params.get("date_from")
+        date_to = request.query_params.get("date_to")
+        assigned_to = request.query_params.get("assigned_to")
+        source = request.query_params.get("source")
+        category_slug = request.query_params.get("category_slug")
+        if date_from:
+            qs = qs.filter(created_at__date__gte=date_from)
+        if date_to:
+            qs = qs.filter(created_at__date__lte=date_to)
+        if assigned_to:
+            qs = qs.filter(assigned_to_id=assigned_to)
+        if source:
+            qs = qs.filter(source=source)
+        if category_slug:
+            qs = qs.filter(lead__category__slug=category_slug)
+        summary = list(
+            qs.annotate(day=TruncDate("created_at"))
+            .values("day", "assigned_to_id", "assigned_to__name", "assigned_by_id", "assigned_by__name")
+            .annotate(count=Count("id"))
+            .order_by("-day", "-count")[:200]
+        )
+        by_person = list(
+            qs.values("assigned_to_id", "assigned_to__name")
+            .annotate(count=Count("id"))
+            .order_by("-count")[:50]
+        )
+        today = timezone.localdate()
+        today_qs = LeadAssignment.objects.filter(created_at__date=today)
+        today_by_person = list(
+            today_qs.values("assigned_to_id", "assigned_to__name")
+            .annotate(count=Count("id"))
+            .order_by("-count")
+        )
+        recent = [
+            {
+                "id": a.id,
+                "date": timezone.localtime(a.created_at).strftime("%Y-%m-%d"),
+                "time": timezone.localtime(a.created_at).strftime("%H:%M"),
+                "lead_id": a.lead_id,
+                "lead_number": a.lead.lead_number if a.lead else "",
+                "company_name": a.lead.company_name if a.lead else "",
+                "category": a.lead.category.name if a.lead and a.lead.category else "",
+                "assigned_to": a.assigned_to.name if a.assigned_to else "",
+                "assigned_to_id": a.assigned_to_id,
+                "assigned_by": a.assigned_by.name if a.assigned_by else "",
+                "previous": a.previous_user.name if a.previous_user else "",
+                "source": a.source,
+                "assigned_at": timezone.localtime(a.created_at).isoformat(),
+            }
+            for a in qs.order_by("-created_at")[:80]
+        ]
+        unassigned_qs = scoped_leads(request.user).filter(assigned_to__isnull=True)
+        unassigned_total = unassigned_qs.count()
+        unassigned_by_category = [
+            {
+                "slug": row["category__slug"] or "",
+                "name": row["category__name"] or "Uncategorised",
+                "count": row["count"],
+            }
+            for row in unassigned_qs.values("category__slug", "category__name").annotate(count=Count("id")).order_by("-count")
+        ]
+        today_by_category = [
+            {
+                "slug": row["lead__category__slug"] or "",
+                "name": row["lead__category__name"] or "Uncategorised",
+                "count": row["count"],
+            }
+            for row in today_qs.values("lead__category__slug", "lead__category__name").annotate(count=Count("id")).order_by("-count")
+        ]
+        return Response(
+            {
+                "today": today.isoformat(),
+                "unassigned_total": unassigned_total,
+                "unassigned_by_category": unassigned_by_category,
+                "today_by_category": today_by_category,
+                "today_total": today_qs.count(),
+                "today_by_person": today_by_person,
+                "summary": [
+                    {
+                        "date": (row["day"].isoformat() if row["day"] else ""),
+                        "assigned_to_id": row["assigned_to_id"],
+                        "assigned_to": row["assigned_to__name"] or "Unassigned",
+                        "assigned_by_id": row["assigned_by_id"],
+                        "assigned_by": row["assigned_by__name"] or "—",
+                        "count": row["count"],
+                    }
+                    for row in summary
+                ],
+                "by_person": [
+                    {
+                        "assigned_to_id": row["assigned_to_id"],
+                        "assigned_to": row["assigned_to__name"] or "Unassigned",
+                        "count": row["count"],
+                    }
+                    for row in by_person
+                ],
+                "recent": recent,
+            }
+        )
 
     @action(detail=False, methods=["get"])
     def reports(self, request):
@@ -1155,6 +1447,15 @@ class FollowUpViewSet(viewsets.ModelViewSet):
             qs = qs.filter(is_done=True)
         return qs
 
+    def perform_create(self, serializer):
+        user = self.request.user
+        lead = serializer.validated_data.get("lead")
+        assert_lead_in_scope(user, lead)
+        serializer.save(
+            created_by=user,
+            assigned_to=serializer.validated_data.get("assigned_to") or getattr(lead, "assigned_to", None),
+        )
+
     @action(detail=True, methods=["post"])
     def complete(self, request, pk=None):
         fu = self.get_object()
@@ -1235,7 +1536,7 @@ def _read_tabular(upload, name):
     return data, headers
 
 
-def _validate_import_row(payload):
+def _validate_import_row(payload, category=None):
     mobile = valid_mobile(payload.get("mobile"))
     if not mobile:
         return "failed", "Valid mobile number is required"
@@ -1245,6 +1546,10 @@ def _validate_import_row(payload):
     email = (payload.get("email") or payload.get("student_email") or "").strip()
     if email and not EMAIL_RE.match(email):
         return "failed", "Invalid email"
+    if category:
+        missing = missing_required_category_fields(category.slug, payload)
+        if missing:
+            return "failed", f"Required: {', '.join(missing)}"
     return "valid", ""
 
 
@@ -1262,7 +1567,7 @@ def _apply_payload(lead, payload, batch):
     lead.lead_type = payload.get("lead_type") or lead.lead_type or ""
     lead.product_interest = payload.get("product_interest") or payload.get("scooter_model") or payload.get("interested_course") or lead.product_interest or ""
     lead.quantity_required = payload.get("quantity_required") or payload.get("expected_quantity") or payload.get("required_quantity") or lead.quantity_required or ""
-    lead.expected_budget = payload.get("expected_budget") or payload.get("target_price") or lead.expected_budget or ""
+    lead.expected_budget = payload.get("expected_budget") or payload.get("target_price") or payload.get("budget") or lead.expected_budget or ""
     heat = (payload.get("heat") or payload.get("lead_priority") or lead.heat or "warm").lower()
     lead.heat = heat if heat in ("hot", "warm", "cold") else "warm"
     lead.notes = payload.get("notes") or lead.notes or ""

@@ -1,34 +1,39 @@
-from django.core.mail import send_mail
-from django.conf import settings
+from django.utils import timezone
 
-from activity.utils import log_activity
 from .models import Notification
 
+KIND_ALIASES = {
+    "followup": Notification.Kind.FOLLOW_UP,
+    "follow-up": Notification.Kind.FOLLOW_UP,
+    "follow_up": Notification.Kind.FOLLOW_UP,
+}
 
-def notify(user, kind, title, body="", link="", whatsapp_hint="", request=None):
+
+def _normalize_kind(kind):
+    raw = str(kind or "").strip()
+    if raw in KIND_ALIASES:
+        return KIND_ALIASES[raw]
+    valid = {choice[0] for choice in Notification.Kind.choices}
+    if raw in valid:
+        return raw
+    return Notification.Kind.SYSTEM
+
+
+def notify(user, kind, title, body="", link=""):
+    """Create an in-app notification. Same user + kind + link (or title) is unique per local day."""
     if not user:
         return None
-    n = Notification.objects.create(
-        user=user,
-        kind=kind,
-        title=title,
-        body=body,
-        link=link,
-        whatsapp_hint=whatsapp_hint,
-    )
-    if getattr(user, "email", None):
-        try:
-            send_mail(
-                subject=f"SPARS ERP · {title}",
-                message=body or title,
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[user.email],
-                fail_silently=True,
-            )
-            n.email_sent = True
-            n.save(update_fields=["email_sent"])
-        except Exception:
-            pass
-    if request:
-        log_activity(request.user, "notify", "Notification", n.id, title, request)
-    return n
+    kind = _normalize_kind(kind)
+    title = str(title or "")[:200]
+    body = str(body or "")
+    link = str(link or "")[:255]
+    today = timezone.localdate()
+    qs = Notification.objects.filter(user=user, kind=kind, created_at__date=today)
+    if link:
+        qs = qs.filter(link=link)
+    else:
+        qs = qs.filter(title=title)
+    existing = qs.order_by("id").first()
+    if existing:
+        return existing
+    return Notification.objects.create(user=user, kind=kind, title=title, body=body, link=link)

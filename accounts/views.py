@@ -288,7 +288,7 @@ class UserViewSet(viewsets.ModelViewSet):
         qs = User.objects.filter(
             role__in=[User.Role.SALES, User.Role.COUNSELLING, User.Role.MANAGER],
             is_active=True,
-        )
+        ).order_by("name")
         return Response(UserSerializer(qs, many=True).data)
 
     @action(detail=True, methods=["post"])

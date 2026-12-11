@@ -12,18 +12,23 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from accounts.models import User
-from accounts.permissions import IsInternalUser
+from accounts.permissions import CanManageLeads, IsInternalUser
 
-from .crm_views import _excel, log_activity_row, scoped_leads
-from .models import Department, Lead, LeadActivity, LeadCall, LeadFollowUp, SalesTarget
+from .crm_schema import PRODUCT_SLUGS
+from .crm_views import _excel, assert_lead_in_scope, log_activity_row, scoped_leads
+from .kpi import (
+    CONNECTED_OUTCOME,
+    CONTACT_OUTCOMES,
+    REVENUE_NOTES,
+    assigned_lead_ids,
+    build_employee_kpi,
+    kpi_weights,
+    unattributed_finance,
+)
+from .models import Department, Lead, LeadActivity, LeadAssignment, LeadCall, LeadFollowUp, SalesTarget
 from .notify import notify
 
-CONNECTED = {
-    LeadCall.Outcome.CONNECTED,
-    LeadCall.Outcome.INTERESTED,
-    LeadCall.Outcome.NOT_INTERESTED,
-    LeadCall.Outcome.CALLBACK,
-}
+CONNECTED = {CONNECTED_OUTCOME}
 OPEN_STATUSES = ["new", "contacted", "follow_up", "interested", "negotiation"]
 PERF_ROLES = [User.Role.SALES, User.Role.COUNSELLING, User.Role.MANAGER, User.Role.DIGITAL_MARKETING]
 
@@ -55,7 +60,7 @@ def date_range(request):
     return date_from, date_to
 
 
-def apply_lead_filters(qs, request):
+def apply_lead_filters(qs, request, dates=True):
     slug = request.query_params.get("category_slug")
     dept = request.query_params.get("department")
     date_from, date_to = date_range(request)
@@ -63,10 +68,11 @@ def apply_lead_filters(qs, request):
         qs = qs.filter(category__slug=slug)
     if dept:
         qs = qs.filter(assigned_department_id=dept)
-    if date_from:
-        qs = qs.filter(created_at__date__gte=date_from)
-    if date_to:
-        qs = qs.filter(created_at__date__lte=date_to)
+    if dates:
+        if date_from:
+            qs = qs.filter(created_at__date__gte=date_from)
+        if date_to:
+            qs = qs.filter(created_at__date__lte=date_to)
     return qs
 
 
@@ -74,6 +80,17 @@ def leads_for_employee(base_qs, emp):
     if emp.role == User.Role.DIGITAL_MARKETING:
         return base_qs.filter(created_by=emp)
     return base_qs.filter(assigned_to=emp)
+
+
+def assigned_count_for(emp, request, current_qs):
+    """Unique leads assigned to emp in the date range (assignment history), else current book."""
+    date_from, date_to = date_range(request)
+    slug = request.query_params.get("category_slug") or ""
+    if emp.role == User.Role.DIGITAL_MARKETING:
+        return current_qs.count()
+    if not date_from and not date_to:
+        return current_qs.count()
+    return len(assigned_lead_ids(emp, date_from or "", date_to or "", slug))
 
 
 def calls_for(emp, request):
@@ -128,62 +145,83 @@ def target_for(emp, month=None, category_id=None):
 
 
 def build_row(emp, request, leads_qs):
-    today = timezone.localdate()
-    mine = leads_for_employee(leads_qs, emp)
-    calls = calls_for(emp, request)
-    fus = followups_for(emp, request)
-    assigned = mine.count()
-    converted = mine.filter(status=Lead.Status.WON).count()
-    connected = calls.filter(outcome__in=CONNECTED).count()
-    total_calls = calls.count()
-    duration = calls.exclude(duration_seconds=None).aggregate(s=Sum("duration_seconds"))["s"] or 0
-    revenue = sum(parse_money(v) for v in mine.filter(status=Lead.Status.WON).values_list("expected_budget", flat=True))
-    tgt = target_for(emp)
-    conv_tgt = (tgt.conversion_target if tgt else 0) or 0
-    rev_tgt = float(tgt.revenue_target) if tgt else 0
-    achievement = round((converted / conv_tgt) * 100, 1) if conv_tgt else (100.0 if converted else 0.0)
+    current_qs = apply_lead_filters(scoped_leads(request.user), request, dates=False)
+    mine = leads_for_employee(current_qs, emp)
+    kpi = build_employee_kpi(emp, request)
+    leads = kpi["leads"]
+    calls = kpi["calls"]
+    fus = kpi["followups"]
+    fin = kpi["finance"]
+    tgt = kpi["targets"]
+    ach = kpi["achievement"]
+    by_category = kpi.get("by_category") or {}
     return {
         "employee_id_pk": emp.id,
         "name": emp.name,
         "employee_id": emp.employee_id or "",
         "role": emp.role,
         "department": dept_name(emp),
-        "assigned": assigned,
-        "new": mine.filter(status=Lead.Status.NEW).count(),
-        "contacted": mine.filter(status=Lead.Status.CONTACTED).count(),
-        "interested": mine.filter(status=Lead.Status.INTERESTED).count(),
+        "assigned": leads["assigned"],
+        "current_assigned": leads["current_assigned"],
+        "new": leads["new_assigned"],
+        "contacted": leads["contacted"],
+        "interested": leads["interested"],
+        "negotiation": leads["negotiation"],
+        "pending": leads["pending"],
         "hot": mine.filter(heat="hot").count(),
         "warm": mine.filter(heat="warm").count(),
         "cold": mine.filter(heat="cold").count(),
-        "followups": fus.count(),
-        "pending_followups": fus.filter(is_done=False, due_at__date__gte=today).count(),
-        "overdue_followups": fus.filter(is_done=False, due_at__date__lt=today).count(),
-        "converted": converted,
-        "lost": mine.filter(status=Lead.Status.LOST).count(),
-        "total_calls": total_calls,
-        "connected_calls": connected,
-        "not_connected_calls": total_calls - connected,
-        "call_duration_seconds": duration,
-        "conversion_rate": round((converted / assigned) * 100, 1) if assigned else 0,
-        "revenue": round(revenue, 2),
-        "lead_target": tgt.lead_target if tgt else 0,
-        "conversion_target": conv_tgt,
-        "revenue_target": rev_tgt,
-        "target_achievement": achievement,
-        "hot_lead_sla_hours": tgt.hot_lead_sla_hours if tgt else 24,
+        "followups": fus["total_followups"],
+        "completed_followups": fus["completed_followups"],
+        "pending_followups": fus["pending_followups"],
+        "overdue_followups": fus["overdue_followups"],
+        "today_followups": fus["today_followups"],
+        "missed_followups": fus["missed_followups"],
+        "followup_completion_rate": fus["completion_rate"],
+        "converted": leads["won"],
+        "lost": leads["lost"],
+        "total_calls": calls["total_calls"],
+        "connected_calls": calls["connected_calls"],
+        "not_connected_calls": calls["not_connected_calls"],
+        "busy_calls": calls["busy_calls"],
+        "no_answer_calls": calls["no_answer_calls"],
+        "interested_calls": calls["interested_calls"],
+        "callback_calls": calls["callback_calls"],
+        "call_duration_seconds": calls["call_duration_seconds"],
+        "avg_duration_seconds": calls["avg_duration_seconds"],
+        "conversion_rate": leads["conversion_rate"],
+        "by_category": by_category,
+        "expected_budget_total": fin["expected_budget_total"],
+        "actual_revenue": fin["actual_revenue"],
+        "collections": fin["collections"],
+        "outstanding": fin["outstanding"],
+        "revenue": fin["actual_revenue"],
+        "revenue_is_actual": True,
+        "revenue_label": fin["revenue_label"],
+        "lead_target": tgt["lead_target"],
+        "call_target": tgt["call_target"],
+        "conversion_target": tgt["conversion_target"],
+        "revenue_target": tgt["revenue_target"],
+        "collection_target": tgt["collection_target"],
+        "followup_target": tgt["followup_target"],
+        "lead_achievement": ach["leads"],
+        "call_achievement": ach["calls"],
+        "followup_achievement": ach["followups"],
+        "revenue_achievement": ach["revenue"],
+        "collection_achievement": ach["collections"],
+        "target_achievement": ach["combined"],
+        "combined_formula": ach["combined_formula"],
+        "kpi_weights": ach["weights"],
+        "hot_lead_sla_hours": 24,
+        "kpis": kpi,
     }
 
 
 def score_row(row):
-    return round(
-        row["converted"] * 30
-        + row["connected_calls"] * 0.4
-        + row["hot"] * 8
-        + (row["followups"] - row["overdue_followups"]) * 2
-        + row["conversion_rate"] * 0.5
-        + min(row["target_achievement"], 150) * 0.2,
-        1,
-    )
+    """Configurable weighted score of KPI achievements. Missing targets are skipped, not treated as 100%."""
+    if row.get("target_achievement") is not None:
+        return row["target_achievement"]
+    return None
 
 
 class LeadCallSerializer(serializers.ModelSerializer):
@@ -223,15 +261,42 @@ class LeadCallSerializer(serializers.ModelSerializer):
 class SalesTargetSerializer(serializers.ModelSerializer):
     employee_name = serializers.CharField(source="employee.name", read_only=True)
     employee_code = serializers.CharField(source="employee.employee_id", read_only=True)
+    category_name = serializers.CharField(source="category.name", read_only=True)
+    category_slug = serializers.CharField(source="category.slug", read_only=True)
 
     class Meta:
         model = SalesTarget
         fields = "__all__"
+        extra_kwargs = {"category": {"required": False, "allow_null": True}}
+        validators = []
+
+    def validate(self, attrs):
+        from calendar import monthrange
+
+        month = attrs.get("month") or getattr(self.instance, "month", None)
+        if month:
+            month = month.replace(day=1)
+            attrs["month"] = month
+            attrs.setdefault("period_start", getattr(self.instance, "period_start", None) or month)
+            last = month.replace(day=monthrange(month.year, month.month)[1])
+            attrs.setdefault("period_end", getattr(self.instance, "period_end", None) or last)
+            if not attrs.get("period_start"):
+                attrs["period_start"] = month
+            if not attrs.get("period_end"):
+                attrs["period_end"] = last
+        emp = attrs.get("employee") or getattr(self.instance, "employee", None)
+        cat = attrs["category"] if "category" in attrs else getattr(self.instance, "category", None)
+        qs = SalesTarget.objects.filter(employee=emp, month=month, category=cat)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise ValidationError("A target already exists for this employee, month and category. Edit the existing record instead.")
+        return attrs
 
 
 class LeadCallViewSet(viewsets.ModelViewSet):
     serializer_class = LeadCallSerializer
-    permission_classes = [IsInternalUser]
+    permission_classes = [CanManageLeads]
     filterset_fields = ["outcome", "call_type", "employee", "lead"]
     search_fields = ["lead__lead_number", "lead__company_name", "notes"]
 
@@ -239,7 +304,7 @@ class LeadCallViewSet(viewsets.ModelViewSet):
         user = self.request.user
         qs = LeadCall.objects.select_related("lead", "employee", "lead__category")
         vis = visible_employees(user)
-        qs = qs.filter(employee__in=vis)
+        qs = qs.filter(employee__in=vis, lead__in=scoped_leads(user))
         date_from, date_to = date_range(self.request)
         if date_from:
             qs = qs.filter(called_at__date__gte=date_from)
@@ -252,6 +317,8 @@ class LeadCallViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         user = self.request.user
+        lead = serializer.validated_data.get("lead")
+        assert_lead_in_scope(user, lead)
         emp_id = self.request.data.get("employee")
         if emp_id and (user.is_admin or user.is_manager):
             emp = visible_employees(user).filter(pk=emp_id).first() or user
@@ -266,7 +333,7 @@ class LeadCallViewSet(viewsets.ModelViewSet):
             body=call.notes,
             user=user,
         )
-        if call.outcome in CONNECTED and lead.status == Lead.Status.NEW:
+        if call.outcome in CONTACT_OUTCOMES and lead.status == Lead.Status.NEW:
             lead.status = Lead.Status.CONTACTED
             lead.save(update_fields=["status"])
         if call.next_follow_up:
@@ -276,7 +343,7 @@ class LeadCallViewSet(viewsets.ModelViewSet):
             lead.next_follow_up = call.next_follow_up
             lead.save(update_fields=["next_follow_up"])
         if call.outcome == LeadCall.Outcome.CALLBACK and lead.assigned_to:
-            notify(lead.assigned_to, "followup", f"Call back requested {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
+            notify(lead.assigned_to, "follow_up", f"Call back requested {lead.lead_number}", lead.company_name, link=f"/crm/leads/{lead.id}")
 
 
 class SalesTargetViewSet(viewsets.ModelViewSet):
@@ -304,7 +371,12 @@ class SalesTargetViewSet(viewsets.ModelViewSet):
         month = serializer.validated_data.get("month")
         if month:
             serializer.validated_data["month"] = month.replace(day=1)
-        serializer.save()
+        try:
+            serializer.save()
+        except Exception as exc:
+            if "unique" in str(exc).lower():
+                raise ValidationError("A target already exists for this employee, month and category.")
+            raise
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -317,6 +389,45 @@ class SalesTargetViewSet(viewsets.ModelViewSet):
         if not (user.is_admin or user.is_manager):
             raise PermissionDenied("Only admin or manager can delete targets.")
         instance.delete()
+
+    @action(detail=False, methods=["get", "put", "patch"])
+    def kpi_weights(self, request):
+        from company.models import CompanySettings
+
+        settings_obj = CompanySettings.get_solo()
+        if request.method == "GET":
+            return Response(
+                {
+                    "leads": settings_obj.kpi_weight_leads,
+                    "calls": settings_obj.kpi_weight_calls,
+                    "followups": settings_obj.kpi_weight_followups,
+                    "revenue": settings_obj.kpi_weight_revenue,
+                    "formula": "Combined = (lead%×wL + call%×wC + follow-up%×wF + revenue%×wR) / sum(weights used). Zero-target KPIs are omitted, never treated as 100%.",
+                }
+            )
+        if not (request.user.is_admin or request.user.is_manager):
+            raise PermissionDenied("Only admin or manager can change KPI weights.")
+        data = request.data or {}
+        for key, field in (
+            ("leads", "kpi_weight_leads"),
+            ("calls", "kpi_weight_calls"),
+            ("followups", "kpi_weight_followups"),
+            ("revenue", "kpi_weight_revenue"),
+        ):
+            if key in data:
+                val = int(data.get(key) or 0)
+                if val < 0 or val > 100:
+                    raise ValidationError({key: "Weight must be 0–100."})
+                setattr(settings_obj, field, val)
+        settings_obj.save()
+        return Response(
+            {
+                "leads": settings_obj.kpi_weight_leads,
+                "calls": settings_obj.kpi_weight_calls,
+                "followups": settings_obj.kpi_weight_followups,
+                "revenue": settings_obj.kpi_weight_revenue,
+            }
+        )
 
 
 class SalesTeamViewSet(viewsets.ViewSet):
@@ -338,6 +449,9 @@ class SalesTeamViewSet(viewsets.ViewSet):
             row = build_row(emp, request, leads_qs)
             row["overall_score"] = score_row(row)
             rows.append(row)
+        emp_filter = request.query_params.get("employee_id")
+        if emp_filter:
+            rows = [r for r in rows if str(r["employee_id_pk"]) == str(emp_filter)]
         return rows
 
     @action(detail=False, methods=["get"])
@@ -346,8 +460,8 @@ class SalesTeamViewSet(viewsets.ViewSet):
         ordering = request.query_params.get("ordering") or "-overall_score"
         reverse = ordering.startswith("-")
         key = ordering.lstrip("-")
-        if key in {"assigned", "contacted", "hot", "converted", "lost", "total_calls", "connected_calls", "conversion_rate", "revenue", "target_achievement", "overall_score"}:
-            rows.sort(key=lambda r: r.get(key) or 0, reverse=reverse)
+        if key in {"assigned", "contacted", "hot", "converted", "lost", "total_calls", "connected_calls", "conversion_rate", "revenue", "actual_revenue", "collections", "target_achievement", "overall_score"}:
+            rows.sort(key=lambda r: (r.get(key) is None, -(r.get(key) or 0) if reverse else (r.get(key) or 0)))
         if request.query_params.get("format") == "xlsx":
             headers = [
                 "Employee",
@@ -364,8 +478,15 @@ class SalesTeamViewSet(viewsets.ViewSet):
                 "Converted",
                 "Lost",
                 "Conv %",
-                "Revenue",
-                "Target %",
+                "Actual Sales",
+                "Collections",
+                "Expected Budget",
+                "Combined KPI",
+                "Scooter",
+                "Battery",
+                "Cells",
+                "Spare Parts",
+                "Counselling",
             ]
             data = [
                 (
@@ -383,29 +504,60 @@ class SalesTeamViewSet(viewsets.ViewSet):
                     r["converted"],
                     r["lost"],
                     r["conversion_rate"],
-                    r["revenue"],
-                    r["target_achievement"],
+                    r["actual_revenue"],
+                    r["collections"],
+                    r["expected_budget_total"],
+                    r["target_achievement"] if r["target_achievement"] is not None else "N/A",
+                    r["by_category"].get("scooter", {}).get("assigned", 0),
+                    r["by_category"].get("battery", {}).get("assigned", 0),
+                    r["by_category"].get("cell", {}).get("assigned", 0),
+                    r["by_category"].get("spare_parts", {}).get("assigned", 0),
+                    r["by_category"].get("counselling", {}).get("assigned", 0),
                 )
                 for r in rows
             ]
             return _excel("sales-performance.xlsx", headers, data)
+        date_from, date_to = date_range(request)
+        unattr = unattributed_finance(date_from or "", date_to or "")
+        scored = [r for r in rows if r.get("target_achievement") is not None]
+        best = sorted(scored, key=lambda r: r["target_achievement"], reverse=True)[:5]
+        below = [r for r in scored if r["target_achievement"] < 100]
         totals = {
             "employees": len(rows),
             "assigned": sum(r["assigned"] for r in rows),
             "hot": sum(r["hot"] for r in rows),
             "converted": sum(r["converted"] for r in rows),
+            "lost": sum(r["lost"] for r in rows),
             "total_calls": sum(r["total_calls"] for r in rows),
             "connected_calls": sum(r["connected_calls"] for r in rows),
+            "completed_followups": sum(r.get("completed_followups") or 0 for r in rows),
+            "pending_followups": sum(r["pending_followups"] for r in rows),
             "overdue_followups": sum(r["overdue_followups"] for r in rows),
-            "revenue": round(sum(r["revenue"] for r in rows), 2),
+            "actual_revenue": round(sum(r.get("actual_revenue") or 0 for r in rows), 2),
+            "collections": round(sum(r.get("collections") or 0 for r in rows), 2),
+            "outstanding": round(sum(r.get("outstanding") or 0 for r in rows), 2),
+            "unattributed_sales": unattr["actual_revenue"],
+            "unattributed_invoices": unattr["invoice_count"],
+            "expected_budget_total": round(sum(r["expected_budget_total"] for r in rows), 2),
+            "revenue": round(sum(r.get("actual_revenue") or 0 for r in rows), 2),
+            "revenue_label": "Actual Sales (excl. GST)",
+            "revenue_notes": REVENUE_NOTES,
+            "kpi_weights": kpi_weights(),
         }
-        return Response({"totals": totals, "results": rows})
+        return Response(
+            {
+                "totals": totals,
+                "results": rows,
+                "best_performers": [{"id": r["employee_id_pk"], "name": r["name"], "achievement": r["target_achievement"]} for r in best],
+                "below_target": [{"id": r["employee_id_pk"], "name": r["name"], "achievement": r["target_achievement"]} for r in below],
+            }
+        )
 
     @action(detail=False, methods=["get"])
     def leaderboard(self, request):
         rows = self._rows(request)
         def ranks(field):
-            ordered = sorted(rows, key=lambda r: r.get(field) or 0, reverse=True)
+            ordered = sorted(rows, key=lambda r: (r.get(field) is None, -(r.get(field) or 0)))
             return {r["employee_id_pk"]: i + 1 for i, r in enumerate(ordered)}
 
         r_calls = ranks("connected_calls")

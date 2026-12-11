@@ -108,6 +108,7 @@ class LeadSerializer(serializers.ModelSerializer):
             "created_by",
             "created_at",
             "updated_at",
+            "assigned_at",
             "import_batch",
             "is_deleted",
         )
