@@ -33,6 +33,7 @@ from .serializers import (
     OfficeLocationSerializer,
 )
 from .productivity import build_daily_productivity, productivity_excel_response
+from .month_sheet import build_month_sheet, month_sheet_excel_response
 from .services import (
     apply_correction,
     attendance_process,
@@ -212,6 +213,19 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         fmt = (request.query_params.get("export") or "").lower()
         if fmt in ("xlsx", "excel"):
             return productivity_excel_response(payload)
+        return Response(payload)
+
+    @action(detail=False, methods=["get"])
+    def month_sheet(self, request):
+        payload = build_month_sheet(
+            request.user,
+            year=request.query_params.get("year"),
+            month=request.query_params.get("month"),
+            employee_id=request.query_params.get("employee_id") or None,
+        )
+        fmt = (request.query_params.get("export") or "").lower()
+        if fmt in ("xlsx", "excel"):
+            return month_sheet_excel_response(payload)
         return Response(payload)
 
     @action(detail=False, methods=["get"], permission_classes=[CanReviewAttendance])
