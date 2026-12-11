@@ -46,6 +46,9 @@ class Migration(migrations.Migration):
             name="assigned_at",
             field=models.DateTimeField(blank=True, db_index=True, null=True),
         ),
+        # db_index is added in 0006. PostgreSQL cannot CREATE INDEX on
+        # enterprise_leadassignment in the same transaction as ADD COLUMN
+        # with a default (row backfill fires FK triggers).
         migrations.AddField(
             model_name="leadassignment",
             name="source",
@@ -57,7 +60,6 @@ class Migration(migrations.Migration):
                     ("import", "Excel / bulk import"),
                     ("auto_rule", "Automatic assignment rule"),
                 ],
-                db_index=True,
                 default="manual",
                 max_length=20,
             ),
