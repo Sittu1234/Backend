@@ -4,8 +4,8 @@ import re
 from datetime import timedelta
 
 from django.db import connection, transaction
-from django.db.models import Count, Q
-from django.db.models.functions import TruncDate
+from django.db.models import Count, Q, OuterRef, Subquery
+from django.db.models.functions import Coalesce, TruncDate
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -440,12 +440,15 @@ class LeadViewSet(viewsets.ModelViewSet):
                 hist = hist.filter(created_at__date__lte=assigned_to_date)
             if assignment_user:
                 hist = hist.filter(assigned_to_id=assignment_user)
-            qs = qs.filter(pk__in=hist.values("lead_id"))
-        elif table_has_column("enterprise_lead", "assigned_at"):
-            if assigned_from:
-                qs = qs.filter(assigned_at__date__gte=assigned_from)
-            if assigned_to_date:
-                qs = qs.filter(assigned_at__date__lte=assigned_to_date)
+            match = Q(pk__in=hist.values("lead_id"))
+            if table_has_column("enterprise_lead", "assigned_at") and (assigned_from or assigned_to_date):
+                extra = Q()
+                if assigned_from:
+                    extra &= Q(assigned_at__date__gte=assigned_from)
+                if assigned_to_date:
+                    extra &= Q(assigned_at__date__lte=assigned_to_date)
+                match |= extra
+            qs = qs.filter(match)
         return qs
 
     def perform_create(self, serializer):
@@ -712,10 +715,33 @@ class LeadViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def added_summary(self, request):
         qs = self.filter_queryset(self.get_queryset())
-        dates = list(qs.dates("created_at", "day"))[-40:]
+        by = (request.query_params.get("by") or "").lower()
+        date_field = "created_at"
+        if by == "assigned":
+            assignee = request.query_params.get("assigned_to")
+            if assignee:
+                qs = qs.filter(assigned_to_id=assignee)
+            elif getattr(request.user, "is_sales", False) or getattr(request.user, "is_counselling", False):
+                qs = qs.filter(assigned_to=request.user)
+            else:
+                qs = qs.filter(assigned_to__isnull=False)
+            last_asg = LeadAssignment.objects.filter(
+                lead_id=OuterRef("pk"),
+                assigned_to_id=OuterRef("assigned_to_id"),
+            ).order_by("-created_at", "-id")
+            assign_dt = Subquery(last_asg.values("created_at")[:1])
+            if table_has_column("enterprise_lead", "assigned_at"):
+                qs = qs.annotate(bucket=TruncDate(Coalesce("assigned_at", assign_dt, "created_at")))
+            else:
+                qs = qs.annotate(bucket=TruncDate(Coalesce(assign_dt, "created_at")))
+            dates = [d for d in qs.values_list("bucket", flat=True).distinct().order_by("-bucket") if d][:40]
+            date_field = "bucket"
+        else:
+            dates = list(reversed(list(qs.dates("created_at", "day"))[-40:]))
+
         by_date = []
-        for day in reversed(dates):
-            day_qs = qs.filter(created_at__date=day)
+        for day in dates:
+            day_qs = qs.filter(bucket=day) if date_field == "bucket" else qs.filter(created_at__date=day)
             cats = list(day_qs.values("category__name").annotate(n=Count("id")).order_by("-n"))
             sources = list(day_qs.values("source").annotate(n=Count("id")).order_by("-n"))
             people = list(day_qs.values("created_by__name").annotate(n=Count("id")).order_by("-n"))
