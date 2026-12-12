@@ -592,6 +592,22 @@ class LeadViewSet(viewsets.ModelViewSet):
         )
 
     @action(detail=True, methods=["get"])
+    def next_in_queue(self, request, pk=None):
+        lead = self.get_object()
+        qs = self.get_queryset().exclude(status__in=[Lead.Status.WON, Lead.Status.LOST]).exclude(pk=lead.pk).order_by("id")
+        nxt = qs.filter(id__gt=lead.id).first() or qs.first()
+        if not nxt:
+            return Response({"id": None, "detail": "No more open leads"})
+        return Response(
+            {
+                "id": nxt.id,
+                "lead_number": nxt.lead_number,
+                "company_name": nxt.company_name,
+                "status": nxt.status,
+            }
+        )
+
+    @action(detail=True, methods=["get"])
     def related(self, request, pk=None):
         lead = self.get_object()
         qs = scoped_leads(request.user).filter(mobile=lead.mobile).exclude(pk=lead.pk)
