@@ -525,6 +525,104 @@ class EmployeeProfileViewSet(viewsets.ModelViewSet):
     search_fields = ["user__name", "user__employee_id", "designation", "aadhaar_number", "pan_number"]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
 
+    @action(detail=False, methods=["get"])
+    def directory(self, request):
+        users = User.objects.filter(is_active=True).exclude(role=User.Role.DEALER).order_by("name")
+        profiles = {p.user_id: p for p in EmployeeProfile.objects.select_related("department").filter(user__in=users)}
+        rows = []
+        for u in users:
+            p = profiles.get(u.id)
+            erp = bool(u.has_usable_password() and not str(u.email or "").endswith("@no-login.local"))
+            rows.append(
+                {
+                    "user": u.id,
+                    "name": u.name,
+                    "employee_id": u.employee_id or "",
+                    "role": u.role,
+                    "mobile": u.mobile or "",
+                    "email": u.email if erp else "",
+                    "erp_access": erp,
+                    "designation": p.designation if p else "",
+                    "joining_date": p.joining_date.isoformat() if p and p.joining_date else None,
+                    "salary": str(p.salary) if p else "",
+                    "aadhaar_number": p.aadhaar_number if p else "",
+                    "pan_number": p.pan_number if p else "",
+                    "profile_id": p.id if p else None,
+                }
+            )
+        return Response(rows)
+
+    def _apply_profile(self, user, data):
+        profile, _ = EmployeeProfile.objects.get_or_create(user=user)
+        from decimal import Decimal, InvalidOperation
+
+        profile.designation = str(data.get("designation") or "").strip()[:120]
+        joining = data.get("joining_date") or None
+        if isinstance(joining, str):
+            joining = joining.strip() or None
+        profile.joining_date = joining
+        salary = data.get("salary")
+        try:
+            profile.salary = Decimal(str(salary)) if salary not in (None, "") else 0
+        except (InvalidOperation, ValueError):
+            profile.salary = 0
+        profile.aadhaar_number = str(data.get("aadhaar_number") or "").strip()[:12]
+        profile.pan_number = str(data.get("pan_number") or "").strip()[:10]
+        profile.save()
+        return profile
+
+    @action(detail=False, methods=["post"])
+    def save(self, request):
+        user = User.objects.filter(pk=request.data.get("user")).exclude(role=User.Role.DEALER).first()
+        if not user:
+            return Response({"detail": "Employee select karo, ya naya employee add karo."}, status=400)
+        name = str(request.data.get("name") or "").strip()
+        if name:
+            user.name = name
+        if "mobile" in request.data:
+            user.mobile = str(request.data.get("mobile") or "").strip()
+        user.save()
+        profile = self._apply_profile(user, request.data)
+        return Response(self.get_serializer(profile).data)
+
+    @action(detail=False, methods=["post"])
+    def hire(self, request):
+        import uuid
+
+        name = str(request.data.get("name") or "").strip()
+        if not name:
+            return Response({"detail": "Employee ka naam likho."}, status=400)
+        erp = bool(request.data.get("erp_access"))
+        email = str(request.data.get("email") or "").strip().lower()
+        role = str(request.data.get("role") or User.Role.SALES)
+        if role not in User.Role.values or role in (User.Role.DEALER, User.Role.ADMIN):
+            role = User.Role.SALES
+        password = str(request.data.get("password") or "")
+        if erp:
+            if not email:
+                return Response({"detail": "ERP login ke liye email chahiye."}, status=400)
+            if len(password) < 8:
+                return Response({"detail": "Password kam se kam 8 characters ka hona chahiye."}, status=400)
+        else:
+            email = email or f"staff-{uuid.uuid4().hex[:12]}@no-login.local"
+        if User.objects.filter(email__iexact=email).exists():
+            return Response({"detail": "Ye email pehle se kisi employee par hai."}, status=400)
+        user = User(
+            name=name,
+            email=email,
+            role=role,
+            mobile=str(request.data.get("mobile") or "").strip(),
+            is_active=True,
+            employee_id=User.next_employee_id(),
+        )
+        if erp:
+            user.set_password(password)
+        else:
+            user.set_unusable_password()
+        user.save()
+        profile = self._apply_profile(user, request.data)
+        return Response(self.get_serializer(profile).data, status=201)
+
 
 class EmployeeDocumentViewSet(viewsets.ModelViewSet):
     queryset = EmployeeDocument.objects.select_related("profile")
