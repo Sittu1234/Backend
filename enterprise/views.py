@@ -527,7 +527,7 @@ class EmployeeProfileViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def directory(self, request):
-        users = User.objects.filter(is_active=True).exclude(role=User.Role.DEALER).order_by("name")
+        users = User.objects.exclude(role=User.Role.DEALER).order_by("name")
         profiles = {p.user_id: p for p in EmployeeProfile.objects.select_related("department").filter(user__in=users)}
         rows = []
         for u in users:
@@ -542,7 +542,9 @@ class EmployeeProfileViewSet(viewsets.ModelViewSet):
                     "mobile": u.mobile or "",
                     "email": u.email if erp else "",
                     "erp_access": erp,
+                    "is_active": u.is_active,
                     "designation": p.designation if p else "",
+                    "department": p.department.name if p and p.department_id else "",
                     "joining_date": p.joining_date.isoformat() if p and p.joining_date else None,
                     "salary": str(p.salary) if p else "",
                     "aadhaar_number": p.aadhaar_number if p else "",
