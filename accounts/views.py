@@ -15,7 +15,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from activity.utils import log_activity
 from customers.models import Customer
 from .models import PasswordResetToken, User
-from .permissions import IsAdmin
+from .permissions import IsAdmin, IsHrOrAdmin
 from .serializers import (
     DealerRegisterSerializer,
     ForgotPasswordSerializer,
@@ -235,6 +235,11 @@ def reset_password(request):
 class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all()
     permission_classes = [IsAdmin]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [IsHrOrAdmin()]
+        return [IsAdmin()]
     search_fields = ["name", "email", "employee_id", "mobile"]
     filterset_fields = ["role", "is_active"]
     ordering_fields = ["name", "created_at", "employee_id"]

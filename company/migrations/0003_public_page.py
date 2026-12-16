@@ -91,7 +91,7 @@ class Migration(migrations.Migration):
                     "about_body",
                     models.TextField(
                         blank=True,
-                        default="Kalpna Traders is the commercial face of SPARS Electric in North India. Dealers get GST-ready quotations, a live price list and a team that shows up for launches, birthdays and festivals alike.",
+                        default="Kalpana Traders is the commercial face of SPARS Electric in North India. Dealers get GST-ready quotations, a live price list and a team that shows up for launches, birthdays and festivals alike.",
                     ),
                 ),
                 ("products_kicker", models.CharField(blank=True, default="Product range", max_length=80)),
@@ -136,7 +136,7 @@ class Migration(migrations.Migration):
                 (
                     "careers_title",
                     models.CharField(
-                        blank=True, default="Build your career with Kalpna Traders", max_length=200
+                        blank=True, default="Build your career with Kalpana Traders", max_length=200
                     ),
                 ),
                 (

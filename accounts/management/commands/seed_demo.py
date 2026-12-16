@@ -94,7 +94,7 @@ class Command(BaseCommand):
         seed_crm()
 
         settings = CompanySettings.get_solo()
-        settings.company_name = "Kalpna Traders"
+        settings.company_name = "Kalpana Traders"
         settings.tagline = "TRUST • QUALITY • GROWTH"
         settings.address = "C-77, Sector-63A, Chautpur"
         settings.city = ""
@@ -113,7 +113,7 @@ class Command(BaseCommand):
         settings.default_gst = Decimal("18")
         settings.pi_prefix = "QT"
         settings.default_terms = (
-            "KALPNA TRADERS: National channel partner of SPARS ELECTRIC.\n"
+            "KALPANA TRADERS: National channel partner of SPARS ELECTRIC.\n"
             "1. This is a computer generated quotation.\n"
             "2. Payment to be made as per agreed terms.\n"
             "3. Prices are exclusive of GST unless mentioned."

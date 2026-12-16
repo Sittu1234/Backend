@@ -66,7 +66,7 @@ def refresh_lead_score(lead: Lead):
 
 def followup_suggestion(lead: Lead) -> str:
     if lead.status == Lead.Status.NEW:
-        return "Call within 30 minutes. Introduce Kalpna Traders batteries / EV range and capture GST + city."
+        return "Call within 30 minutes. Introduce Kalpana Traders batteries / EV range and capture GST + city."
     if lead.status == Lead.Status.CONTACTED:
         return "Share price list PDF and 2 matching SKUs. Book a follow-up for tomorrow."
     if lead.status == Lead.Status.FOLLOW_UP:
@@ -83,16 +83,16 @@ def followup_suggestion(lead: Lead) -> str:
 def draft_email(lead: Lead) -> str:
     return (
         f"Dear {lead.contact_person},\n\n"
-        f"Thank you for your interest in Kalpna Traders ({lead.product_interest or 'our battery & EV range'}).\n"
+        f"Thank you for your interest in Kalpana Traders ({lead.product_interest or 'our battery & EV range'}).\n"
         "Please find our latest price list and product details. "
         "I will be happy to share a formal quotation as per your requirement.\n\n"
-        "Regards,\nKalpna Traders · SPARS ERP"
+        "Regards,\nKalpana Traders · SPARS ERP"
     )
 
 
 def draft_whatsapp(lead: Lead) -> str:
     return (
-        f"Namaste {lead.contact_person}, Kalpna Traders se. "
+        f"Namaste {lead.contact_person}, Kalpana Traders se. "
         f"{lead.product_interest or 'Battery / EV scooter'} ke liye price list bhej raha hoon. "
         "Aapko quotation chahiye to company name, city aur qty bata dijiye."
     )

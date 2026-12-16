@@ -43,7 +43,7 @@ CALENDAR_EVENTS = [
         "kind": "festival",
         "date": date(2026, 11, 8),
         "end_date": date(2026, 11, 9),
-        "description": "Deepavali & Govardhan — office closed. Happy Diwali from Kalpna Traders.",
+        "description": "Deepavali & Govardhan — office closed. Happy Diwali from Kalpana Traders.",
     },
     {
         "title": "Guru Nanak Jayanti",

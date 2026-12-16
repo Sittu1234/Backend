@@ -285,7 +285,7 @@ def _numbered_terms(items, s) -> Table:
 
 
 def _header_block(company, s, page2=False):
-    left = _logo("kalpna-header.png", 24 * mm, 24 * mm) or _company_logo(company, 24 * mm, 24 * mm)
+    left = _logo("kalpana-header.png", 24 * mm, 24 * mm) or _company_logo(company, 24 * mm, 24 * mm)
     right = _logo("kila-header.png", 22 * mm, 22 * mm)
     addr = ", ".join(filter(None, [company.address, company.city, company.pincode]))
     gst_phone = "  |  ".join(
@@ -297,7 +297,7 @@ def _header_block(company, s, page2=False):
             ],
         )
     )
-    brand = (company.company_name or "Kalpna Traders").strip()
+    brand = (company.company_name or "Kalpana Traders").strip()
     if page2:
         center = [
             Paragraph(brand, s["p2brand"]),

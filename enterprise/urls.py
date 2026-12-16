@@ -44,6 +44,7 @@ router.register("notifications", views.NotificationViewSet, basename="notificati
 urlpatterns = [
     path("md/", views.md_dashboard),
     path("ai/", views.ai_assistant),
+    path("ai/chat/", views.ai_chat),
     path("portal/home/", views.portal_home),
     path("portal/products/", views.portal_products),
     path("portal/catalogs/", views.portal_catalogs),

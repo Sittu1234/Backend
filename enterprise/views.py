@@ -102,6 +102,7 @@ from .serializers import (
     WarrantyRegistrationSerializer,
     WorkTaskSerializer,
 )
+from .assistant import answer as assistant_answer
 from .services import apply_stock_move, draft_email, draft_whatsapp, followup_suggestion, process_payroll_run, score_lead
 
 
@@ -896,6 +897,19 @@ def md_dashboard(request):
             "product_performance": list(products),
         }
     )
+
+
+@api_view(["POST"])
+@permission_classes([IsInternalUser])
+def ai_chat(request):
+    message = request.data.get("message")
+    history = request.data.get("history") or []
+    if not isinstance(history, list):
+        history = []
+    try:
+        return Response(assistant_answer(request.user, message, history))
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 @api_view(["GET", "POST"])

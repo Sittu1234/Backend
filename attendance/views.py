@@ -239,6 +239,15 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 return value.strftime("%H:%M:%S")
             return str(value)[:8]
 
+        def _event_clock(event):
+            marked = getattr(event, "marked_at", None) if event else None
+            if not marked:
+                return None
+            try:
+                return timezone.localtime(marked).strftime("%H:%M:%S")
+            except Exception:
+                return _clock(marked)
+
         raw = request.query_params.get("date") or _today().isoformat()
         try:
             day = datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
@@ -330,9 +339,9 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 dept = u.hr_profile.department.name if getattr(u, "hr_profile", None) and u.hr_profile.department else ""
             except Exception:
                 dept = ""
-            check_in = _clock(getattr(rec, "check_in", None))
-            check_out = _clock(getattr(rec, "check_out", None))
-            midday_at = _clock(getattr(rec, "midday_at", None))
+            check_in = _clock(getattr(rec, "check_in", None)) or _event_clock(cin)
+            check_out = _clock(getattr(rec, "check_out", None)) or _event_clock(cout)
+            midday_at = _clock(getattr(rec, "midday_at", None)) or _event_clock(mid)
             mins, hour_status = _working_status(check_in, check_out)
             if rec and not getattr(rec, "working_minutes", None) and mins:
                 rec.working_minutes = mins

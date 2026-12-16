@@ -4,7 +4,7 @@ from company.terms import default_terms_text
 
 
 class CompanySettings(models.Model):
-    company_name = models.CharField(max_length=200, default="Kalpna Traders")
+    company_name = models.CharField(max_length=200, default="Kalpana Traders")
     tagline = models.CharField(
         max_length=200, blank=True, default="TRUST • QUALITY • GROWTH"
     )
@@ -111,7 +111,7 @@ class PublicPage(models.Model):
     about_body = models.TextField(
         blank=True,
         default=(
-            "Kalpna Traders is the commercial face of SPARS Electric in North India. "
+            "Kalpana Traders is the commercial face of SPARS Electric in North India. "
             "Dealers get GST-ready quotations, a live price list and a team that shows "
             "up for launches, birthdays and festivals alike."
         ),
@@ -141,7 +141,7 @@ class PublicPage(models.Model):
 
     careers_kicker = models.CharField(max_length=80, blank=True, default="Careers")
     careers_title = models.CharField(
-        max_length=200, blank=True, default="Build your career with Kalpna Traders"
+        max_length=200, blank=True, default="Build your career with Kalpana Traders"
     )
     careers_body = models.TextField(
         blank=True,

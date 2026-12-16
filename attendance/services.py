@@ -55,8 +55,10 @@ def can_configure_attendance(user):
 
 def staff_queryset(viewer):
     qs = User.objects.filter(is_active=True).exclude(role=User.Role.DEALER)
-    if viewer.is_admin or getattr(viewer, "is_md", False) or viewer.role == User.Role.HR:
-        return qs.exclude(role=User.Role.ADMIN) if not viewer.is_admin else qs.exclude(role=User.Role.DEALER)
+    if viewer.is_admin or viewer.role == User.Role.HR:
+        return qs
+    if getattr(viewer, "is_md", False):
+        return qs.exclude(role=User.Role.ADMIN)
     if viewer.role == User.Role.MANAGER:
         return qs.filter(manager=viewer)
     return qs.filter(pk=viewer.pk)
@@ -109,6 +111,19 @@ def _notify_admins(kind_title, body, link="/attendance"):
         notify(admin, Notification.Kind.SYSTEM, kind_title, body, link=link)
 
 
+def _bind(value):
+    """SQLite on Python 3.12+ does not accept time/datetime objects in raw SQL."""
+    if connection.vendor != "sqlite" or value is None:
+        return value
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if hasattr(value, "hour") and hasattr(value, "strftime"):
+        return value.strftime("%H:%M:%S")
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
 def _fmt_time(value):
     if not value:
         return None
@@ -156,7 +171,7 @@ def record_punch(user, event_type):
     with connection.cursor() as c:
         c.execute(
             "SELECT id, check_in, check_out, status FROM attendance_attendance WHERE user_id = %s AND date = %s",
-            [user.pk, day],
+            [user.pk, _bind(day)],
         )
         row = c.fetchone()
         if event_type == "check_in":
@@ -165,30 +180,28 @@ def record_punch(user, event_type):
             if row:
                 c.execute(
                     "UPDATE attendance_attendance SET check_in = %s, status = %s, marked_by_id = %s, updated_at = %s WHERE id = %s",
-                    [clock, "present", user.pk, ts, row[0]],
+                    [_bind(clock), "present", user.pk, _bind(ts), row[0]],
                 )
                 rec_id = row[0]
-            elif connection.vendor == "postgresql":
-                c.execute(
-                    """
-                    INSERT INTO attendance_attendance
-                        (user_id, date, check_in, status, notes, marked_by_id, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id
-                    """,
-                    [user.pk, day, clock, "present", "", user.pk, ts, ts],
-                )
-                rec_id = c.fetchone()[0]
             else:
-                c.execute(
-                    """
-                    INSERT INTO attendance_attendance
-                        (user_id, date, check_in, status, notes, marked_by_id, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    [user.pk, day, clock, "present", "", user.pk, ts, ts],
+                punch_cols = (
+                    "user_id, date, check_in, status, notes, marked_by_id, "
+                    "late_minutes, early_checkout_minutes, working_minutes, is_late, missing_events, "
+                    "created_at, updated_at"
                 )
-                rec_id = c.lastrowid
+                punch_vals = [_bind(v) for v in (user.pk, day, clock, "present", "", user.pk, 0, 0, 0, False, "", ts, ts)]
+                if connection.vendor == "postgresql":
+                    c.execute(
+                        f"INSERT INTO attendance_attendance ({punch_cols}) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                        punch_vals,
+                    )
+                    rec_id = c.fetchone()[0]
+                else:
+                    c.execute(
+                        f"INSERT INTO attendance_attendance ({punch_cols}) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                        punch_vals,
+                    )
+                    rec_id = c.lastrowid
             return {
                 "id": rec_id,
                 "user": user.pk,
@@ -207,8 +220,8 @@ def record_punch(user, event_type):
             mins, status = _working_status(row[1], clock)
             status = status or (row[3] or "present")
             c.execute(
-                "UPDATE attendance_attendance SET check_out = %s, status = %s, updated_at = %s WHERE id = %s",
-                [clock, status, ts, row[0]],
+                "UPDATE attendance_attendance SET check_out = %s, status = %s, working_minutes = %s, updated_at = %s WHERE id = %s",
+                [_bind(clock), status, mins or 0, _bind(ts), row[0]],
             )
             hours = (mins or 0) / 60.0
             day_type = "half_day" if status == "half_day" else "full_day"
@@ -234,7 +247,7 @@ def record_punch(user, event_type):
                 try:
                     c.execute(
                         "UPDATE attendance_attendance SET midday_at = %s, updated_at = %s WHERE id = %s",
-                        [clock, ts, row[0]],
+                        [_bind(clock), _bind(ts), row[0]],
                     )
                 except Exception:
                     try:

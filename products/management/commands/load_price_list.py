@@ -4,7 +4,7 @@ from products.catalog import sync_today_price_list
 
 
 class Command(BaseCommand):
-    help = "Load today's Kalpna Traders price list: EV scooter, lithium battery, LED battery"
+    help = "Load today's Kalpana Traders price list: EV scooter, lithium battery, LED battery"
 
     def handle(self, *args, **options):
         result = sync_today_price_list()

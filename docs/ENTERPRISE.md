@@ -1,6 +1,6 @@
 # SPARS ERP – Enterprise Company Management
 
-Kalpna Traders operating system on the existing stack: **Next.js 15 + Django REST + PostgreSQL**, deployed on **Vercel + Render + Neon**.
+Kalpana Traders operating system on the existing stack: **Next.js 15 + Django REST + PostgreSQL**, deployed on **Vercel + Render + Neon**.
 
 Roles: `admin` (MD), `sales`, `accountant`, `hr`, `manager`, `technician`, `dealer`.
 

@@ -149,7 +149,7 @@ class LeadSerializer(serializers.ModelSerializer):
             return ""
         from urllib.parse import quote
 
-        return f"mailto:{obj.email}?subject={quote('Kalpna Traders')}&body={quote(draft_email(obj))}"
+        return f"mailto:{obj.email}?subject={quote('Kalpana Traders')}&body={quote(draft_email(obj))}"
 
     def create(self, validated_data):
         lead = super().create(validated_data)

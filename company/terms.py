@@ -1,8 +1,8 @@
 TERMS_SALE = [
-    "This quotation and any resulting sale are governed by Kila Energy (Kalpna Traders) standard terms unless a separate written agreement is signed.",
+    "This quotation and any resulting sale are governed by Kila Energy (Kalpana Traders) standard terms unless a separate written agreement is signed.",
     "Unless expressly stated on the quotation or product datasheet, lithium battery products carry manufacturing-defect warranty only for the period mentioned on the invoice. No implied warranty of fitness for a particular purpose.",
     "All prices are Ex-Works (EXW) from our Noida facility. Freight, loading, handling, insurance, octroi and taxes (other than GST shown) are borne by the buyer.",
-    "Kalpna Traders / Kila Energy is not responsible for loss, damage, delay, theft or shortage after goods are handed over to the transporter or courier.",
+    "Kalpana Traders / Kila Energy is not responsible for loss, damage, delay, theft or shortage after goods are handed over to the transporter or courier.",
     "Transit insurance is not included unless specifically requested, quoted and confirmed in writing before dispatch.",
     "Claims for shortage or transit damage must be reported within 24 hours of delivery with a continuous, unedited unboxing video from sealed outer packaging.",
     "Product specifications, BMS configuration, cell grade, prices and availability are subject to change without prior notice until order is confirmed in writing.",

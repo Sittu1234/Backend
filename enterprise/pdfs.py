@@ -13,7 +13,7 @@ def _header(c, company, title, number):
     c.rect(0, A4[1] - 28 * mm, A4[0], 28 * mm, fill=1, stroke=0)
     c.setFillColorRGB(1, 1, 1)
     c.setFont("Helvetica-Bold", 14)
-    c.drawString(16 * mm, A4[1] - 14 * mm, company.company_name or "Kalpna Traders")
+    c.drawString(16 * mm, A4[1] - 14 * mm, company.company_name or "Kalpana Traders")
     c.setFont("Helvetica", 9)
     c.drawRightString(A4[0] - 16 * mm, A4[1] - 12 * mm, title)
     c.drawRightString(A4[0] - 16 * mm, A4[1] - 18 * mm, number)

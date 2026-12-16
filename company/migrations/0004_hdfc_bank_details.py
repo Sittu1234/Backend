@@ -16,7 +16,7 @@ def restore_kotak_bank(apps, schema_editor):
     CompanySettings = apps.get_model("company", "CompanySettings")
     CompanySettings.objects.filter(pk=1).update(
         bank_name="Kotak Mahindra Bank",
-        bank_account_name="Kalpna Traders",
+        bank_account_name="Kalpana Traders",
         bank_account_number="8550172123",
         bank_ifsc="KKBK0005028",
         bank_branch="Harsha Mall, Greater Noida, 201308",
