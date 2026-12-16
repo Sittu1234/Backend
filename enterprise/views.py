@@ -575,7 +575,7 @@ class EmployeeProfileViewSet(viewsets.ModelViewSet):
     def save(self, request):
         user = User.objects.filter(pk=request.data.get("user")).exclude(role=User.Role.DEALER).first()
         if not user:
-            return Response({"detail": "Employee select karo, ya naya employee add karo."}, status=400)
+            return Response({"detail": "Select an employee, or add a new one."}, status=400)
         name = str(request.data.get("name") or "").strip()
         if name:
             user.name = name
@@ -591,7 +591,7 @@ class EmployeeProfileViewSet(viewsets.ModelViewSet):
 
         name = str(request.data.get("name") or "").strip()
         if not name:
-            return Response({"detail": "Employee ka naam likho."}, status=400)
+            return Response({"detail": "Enter the employee name."}, status=400)
         erp = bool(request.data.get("erp_access"))
         email = str(request.data.get("email") or "").strip().lower()
         role = str(request.data.get("role") or User.Role.SALES)
@@ -600,13 +600,13 @@ class EmployeeProfileViewSet(viewsets.ModelViewSet):
         password = str(request.data.get("password") or "")
         if erp:
             if not email:
-                return Response({"detail": "ERP login ke liye email chahiye."}, status=400)
+                return Response({"detail": "Email is required for an ERP login."}, status=400)
             if len(password) < 8:
-                return Response({"detail": "Password kam se kam 8 characters ka hona chahiye."}, status=400)
+                return Response({"detail": "Password must be at least 8 characters."}, status=400)
         else:
             email = email or f"staff-{uuid.uuid4().hex[:12]}@no-login.local"
         if User.objects.filter(email__iexact=email).exists():
-            return Response({"detail": "Ye email pehle se kisi employee par hai."}, status=400)
+            return Response({"detail": "This email is already used by another employee."}, status=400)
         user = User(
             name=name,
             email=email,
