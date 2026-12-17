@@ -182,6 +182,7 @@ def build_row(emp, request, leads_qs):
         "lost": leads["lost"],
         "total_calls": calls["total_calls"],
         "connected_calls": calls["connected_calls"],
+        "call_daily": calls.get("daily") or [],
         "not_connected_calls": calls["not_connected_calls"],
         "busy_calls": calls["busy_calls"],
         "no_answer_calls": calls["no_answer_calls"],
@@ -525,6 +526,7 @@ class SalesTeamViewSet(viewsets.ViewSet):
         totals = {
             "employees": len(rows),
             "assigned": sum(r["assigned"] for r in rows),
+            "interested": sum(r.get("interested") or 0 for r in rows),
             "hot": sum(r["hot"] for r in rows),
             "converted": sum(r["converted"] for r in rows),
             "lost": sum(r["lost"] for r in rows),
