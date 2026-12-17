@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta
+import threading
+from datetime import datetime, time as dtime, timedelta
 
 from django.db import connection, transaction
 from django.utils import timezone
@@ -159,8 +160,86 @@ def _working_status(check_in, check_out, half_day_hours=4):
     return mins, status
 
 
+AUTO_CHECKOUT = dtime(19, 0, 0)
+AUTO_CHECKOUT_NOTE = "Auto check-out at 7:00 PM"
+_AUTO_CHECKOUT_STARTED = False
+
+
+def close_forgotten_checkouts(now=None):
+    """Check out open punches at 7:00 PM Asia/Kolkata when the employee did not.
+
+    A punch is closed only when check-in is before 7:00 PM and check-out is still empty.
+    Today waits until 7:00 PM. Earlier dates are closed on the next run.
+    """
+    now = timezone.localtime(now or now_local())
+    today_d = now.date()
+    clock = now.time().replace(microsecond=0)
+    include_today = clock >= AUTO_CHECKOUT
+    try:
+        with connection.cursor() as c:
+            date_sql = "date <= %s" if include_today else "date < %s"
+            c.execute(
+                "SELECT id, check_in, notes FROM attendance_attendance "
+                "WHERE check_in IS NOT NULL AND check_out IS NULL AND "
+                + date_sql
+                + " AND (status IS NULL OR status IN ('present', 'half_day', ''))",
+                [_bind(today_d)],
+            )
+            rows = c.fetchall()
+            closed = 0
+            for rec_id, cin, notes in rows:
+                cin_t = _as_clock(cin)
+                if not cin_t or cin_t >= AUTO_CHECKOUT:
+                    continue
+                mins, status = _working_status(cin_t, AUTO_CHECKOUT)
+                note = str(notes or "").strip()
+                if AUTO_CHECKOUT_NOTE not in note:
+                    note = f"{note} {AUTO_CHECKOUT_NOTE}".strip()[:255]
+                c.execute(
+                    "UPDATE attendance_attendance SET check_out = %s, status = %s, "
+                    "working_minutes = %s, notes = %s, updated_at = %s "
+                    "WHERE id = %s AND check_out IS NULL",
+                    [_bind(AUTO_CHECKOUT), status or "present", mins or 0, note, _bind(now), rec_id],
+                )
+                closed += c.rowcount or 0
+        return closed
+    except Exception:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        return 0
+
+
+def start_auto_checkout_loop():
+    """Close forgotten punches within a minute of 7:00 PM while the API is running."""
+    global _AUTO_CHECKOUT_STARTED
+    if _AUTO_CHECKOUT_STARTED:
+        return
+    _AUTO_CHECKOUT_STARTED = True
+
+    def loop():
+        import time
+
+        from django.db import close_old_connections
+
+        while True:
+            try:
+                close_old_connections()
+                close_forgotten_checkouts()
+            except Exception:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            time.sleep(60)
+
+    threading.Thread(target=loop, name="auto-checkout", daemon=True).start()
+
+
 def record_punch(user, event_type):
     """Single write to attendance_attendance (check-in / check-out / midday)."""
+    close_forgotten_checkouts()
     if not user or not getattr(user, "is_authenticated", False) or not getattr(user, "is_internal", False):
         raise ValidationError({"detail": "Only internal employees can mark attendance."})
     event_type = str(event_type or "").strip()

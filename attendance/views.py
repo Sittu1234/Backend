@@ -40,6 +40,7 @@ from .services import (
     can_configure_attendance,
     can_review_attendance,
     gps_schema_ready,
+    close_forgotten_checkouts,
     record_punch,
     now_local,
     refresh_day,
@@ -164,6 +165,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def today(self, request):
+        close_forgotten_checkouts()
         empty = {
             "attendance": None,
             "events": [],
@@ -203,6 +205,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def daily_productivity(self, request):
+        close_forgotten_checkouts()
         payload = build_daily_productivity(
             request.user,
             date_from=request.query_params.get("date_from") or "",
@@ -217,6 +220,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def month_sheet(self, request):
+        close_forgotten_checkouts()
         payload = build_month_sheet(
             request.user,
             year=request.query_params.get("year"),
@@ -230,6 +234,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"], permission_classes=[CanReviewAttendance])
     def roster(self, request):
+        close_forgotten_checkouts()
         from types import SimpleNamespace
 
         def _clock(value):
@@ -521,6 +526,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             connection.rollback()
         except Exception:
             pass
+        close_forgotten_checkouts()
         date_from = request.query_params.get("from") or request.query_params.get("date_from")
         if not date_from:
             date_from = (_today() - timedelta(days=90)).isoformat()
