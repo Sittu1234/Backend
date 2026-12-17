@@ -77,6 +77,30 @@ def dashboard(request):
         gst=Sum("gst_amount"),
     )
     today = timezone.localdate()
+    attendance_today = []
+    try:
+        recs = (
+            Attendance.objects.filter(date=today)
+            .exclude(user__role=User.Role.DEALER)
+            .select_related("user")
+            .order_by("user__name")
+        )
+        for rec in recs:
+            try:
+                attendance_today.append(
+                    {
+                        "user": rec.user_id,
+                        "user_name": rec.user.name,
+                        "user_role": rec.user.role,
+                        "status": rec.status,
+                        "check_in": rec.check_in.strftime("%H:%M:%S") if rec.check_in else None,
+                        "check_out": rec.check_out.strftime("%H:%M:%S") if rec.check_out else None,
+                    }
+                )
+            except Exception:
+                continue
+    except Exception:
+        attendance_today = []
     dealers = dealer_queryset(
         Customer.objects.filter(is_active=True, party_type=Customer.PartyType.DEALER),
         request.user,
@@ -96,6 +120,7 @@ def dashboard(request):
             "sales_team_count": sales_team.count(),
             "present_today": today_att.filter(status=Attendance.Status.PRESENT).count(),
             "absent_today": today_att.filter(status=Attendance.Status.ABSENT).count(),
+            "attendance_today": attendance_today,
             "unmarked_today": max(sales_team.count() - today_att.filter(user__role=User.Role.SALES).count(), 0),
             "monthly_sales": float(this_month.aggregate(s=Sum("grand_total"))["s"] or 0),
             "pending_quotations": pending.count(),
