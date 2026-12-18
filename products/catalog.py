@@ -163,6 +163,42 @@ TODAY_PRICE_LIST = [
 ]
 
 
+def price_bucket(category_name):
+    name = (category_name or "").lower()
+    if "scoot" in name:
+        return "Scooty"
+    if "cell" in name or "batter" in name or "lithium" in name:
+        return "Cells"
+    return ""
+
+
+def today_price_rows():
+    """Current Scooty and Cells prices. Full price includes GST."""
+    from django.utils import timezone
+
+    today = timezone.localtime().strftime("%d %b %Y")
+    buckets = {"Scooty": [], "Cells": []}
+    products = Product.objects.filter(is_active=True).select_related("category").order_by("product_name")
+    for product in products:
+        bucket = price_bucket(product.category.name if product.category_id else "")
+        if not bucket:
+            continue
+        price = Decimal(product.price or 0)
+        gst = Decimal(product.gst or 0)
+        full = (price * (Decimal("1") + gst / Decimal("100"))).quantize(Decimal("0.01"))
+        buckets[bucket].append(
+            {
+                "date": today,
+                "code": product.product_code,
+                "product": product.product_name,
+                "gst": f"{gst:.2f}",
+                "price": f"{price:.2f}",
+                "full_price": f"{full:.2f}",
+            }
+        )
+    return today, buckets
+
+
 def sync_today_price_list():
     cats = {}
     for name, desc in CATEGORIES:

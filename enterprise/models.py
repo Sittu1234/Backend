@@ -115,6 +115,26 @@ class Lead(TimeStamped):
         return f"{self.lead_number} {self.company_name}"
 
 
+class LeadSheetLink(models.Model):
+    """Which Google Sheet row this lead came from, so edits can be written back."""
+
+    lead = models.OneToOneField(Lead, on_delete=models.CASCADE, related_name="sheet_link")
+    sheet_id = models.CharField(max_length=128)
+    tab_name = models.CharField(max_length=100, default="Leads")
+    row_number = models.PositiveIntegerField()
+    sheet_hash = models.CharField(max_length=64, blank=True)
+    app_updated_at = models.DateTimeField(null=True, blank=True)
+    synced_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["sheet_id", "tab_name", "row_number"], name="enterprise_sheet_tab_row_uniq"),
+        ]
+
+    def __str__(self):
+        return f"{self.lead_id} row {self.row_number}"
+
+
 class LeadNote(TimeStamped):
     lead = models.ForeignKey(Lead, on_delete=models.CASCADE, related_name="call_notes")
     author = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)

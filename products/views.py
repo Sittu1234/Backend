@@ -2,7 +2,6 @@ from io import BytesIO
 import os
 
 from django.http import FileResponse, HttpResponse
-from django.utils import timezone
 from openpyxl import Workbook
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -80,29 +79,44 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def price_list(self, request):
-        today = timezone.localdate()
-        wanted = ["EV Scooter", "Lithium Battery", "LED Battery"]
-        groups = []
-        for name in wanted:
-            cat = Category.objects.filter(name=name).first()
-            if not cat:
-                continue
-            items = Product.objects.filter(category=cat, is_active=True).order_by("price")
-            groups.append(
-                {
-                    "category": cat.name,
-                    "description": cat.description,
-                    "items": ProductSerializer(items, many=True, context={"request": request}).data,
-                }
-            )
+        from enterprise.google_sheet import SheetError, read_price_history
+        from products.catalog import today_price_rows
+
+        today, buckets = today_price_rows()
+        history = {}
+        try:
+            history = read_price_history()
+        except SheetError:
+            history = {}
+        sheets = []
+        for name in ("Scooty", "Cells"):
+            saved = history.get(name) or []
+            seen = {(row.get("date"), row.get("code")) for row in saved}
+            live = [row for row in buckets[name] if (row["date"], row["code"]) not in seen]
+            sheets.append({"name": name, "tab": f"Price · {name}", "items": live + saved})
         return Response(
             {
-                "date": today.isoformat(),
+                "date": today,
                 "title": "Price List",
-                "note": "Prices are exclusive of GST. Confirm stock before dispatch.",
-                "groups": groups,
+                "note": "Full price includes GST. Update today saves this date on the Scooty and Cells sheets.",
+                "sheets": sheets,
             }
         )
+
+    @action(detail=False, methods=["post"], permission_classes=[IsAuthenticated], url_path="update_today")
+    def update_today(self, request):
+        from rest_framework.exceptions import PermissionDenied
+
+        from enterprise.google_sheet import SheetError, publish_today_prices
+
+        if not getattr(request.user, "is_internal", False):
+            raise PermissionDenied("Only staff can update the price list.")
+        try:
+            result = publish_today_prices()
+        except SheetError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        log_activity(request.user, "update", "PriceList", 0, f"Updated price list for {result.get('date', '')}")
+        return Response(result)
 
 
 class CatalogPdfViewSet(viewsets.ModelViewSet):

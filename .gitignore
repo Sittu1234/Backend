@@ -9,3 +9,6 @@ media/logos/*
 staticfiles/
 .venv/
 venv/
+google-service-account.json
+google-service-account.json/
+spars-erp-integration-*.json

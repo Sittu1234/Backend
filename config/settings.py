@@ -151,6 +151,11 @@ CSRF_TRUSTED_ORIGINS = list(CORS_ALLOWED_ORIGINS) + ["https://*.vercel.app"]
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 GEOCODING_USER_AGENT = os.getenv("GEOCODING_USER_AGENT", "SPARS-ERP/1.0 (attendance)")
 GOOGLE_GEOCODING_API_KEY = os.getenv("GOOGLE_GEOCODING_API_KEY") or os.getenv("GEOCODING_API_KEY") or ""
+GOOGLE_SHEET_ID = (os.getenv("GOOGLE_SHEET_ID") or "").strip()
+_sheet_key = (os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE") or "").strip()
+if _sheet_key and not os.path.isabs(_sheet_key):
+    _sheet_key = str((BASE_DIR / _sheet_key).resolve())
+GOOGLE_SERVICE_ACCOUNT_FILE = _sheet_key
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (

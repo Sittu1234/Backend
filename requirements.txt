@@ -13,3 +13,5 @@ whitenoise>=6.8
 dj-database-url>=2.3
 python-dateutil>=2.9
 cloudinary>=1.41
+google-api-python-client>=2.160
+google-auth>=2.37

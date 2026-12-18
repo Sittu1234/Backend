@@ -998,6 +998,18 @@ class LeadViewSet(viewsets.ModelViewSet):
         return res
 
     @action(detail=False, methods=["post"])
+    def sync_sheet(self, request):
+        if not (request.user.is_admin or request.user.is_manager):
+            raise PermissionDenied("Only admin or manager can sync the Google Sheet.")
+        from .google_sheet import SheetError, sync_sheet
+
+        try:
+            stats = sync_sheet(actor=request.user)
+        except SheetError as exc:
+            raise ValidationError({"detail": str(exc)}) from exc
+        return Response(stats)
+
+    @action(detail=False, methods=["post"])
     def bulk(self, request):
         user = request.user
         if not (
