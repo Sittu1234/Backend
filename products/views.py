@@ -118,6 +118,30 @@ class ProductViewSet(viewsets.ModelViewSet):
         log_activity(request.user, "update", "PriceList", 0, f"Updated price list for {result.get('date', '')}")
         return Response(result)
 
+    @action(detail=False, methods=["post"], permission_classes=[IsAdmin], url_path="save_price")
+    def save_price(self, request):
+        from enterprise.google_sheet import SheetError, save_price_entry
+
+        try:
+            item = save_price_entry(
+                request.data.get("sheet"),
+                request.data.get("date"),
+                request.data.get("code"),
+                request.data.get("product"),
+                request.data.get("gst"),
+                request.data.get("price"),
+            )
+        except SheetError as exc:
+            return Response({"detail": str(exc)}, status=400)
+        log_activity(
+            request.user,
+            "update",
+            "PriceList",
+            0,
+            f"{item['date']} {item['code']} price {item['price']}",
+        )
+        return Response(item)
+
 
 class CatalogPdfViewSet(viewsets.ModelViewSet):
     queryset = CatalogPdf.objects.select_related("uploaded_by")

@@ -1627,6 +1627,79 @@ def publish_today_prices():
     return {"date": today, "saved": saved}
 
 
+def _price_day(value):
+    from datetime import datetime
+
+    text = _text(value)
+    for fmt in ("%d %b %Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise SheetError("Use a date like 18 Dec 2026.")
+
+
+def save_price_entry(sheet_name, day, code, product, gst, price):
+    """Update one dated price from the website. Other dates on the sheet stay."""
+    from decimal import Decimal, InvalidOperation
+
+    from products.catalog import price_bucket
+    from products.models import Product
+
+    name = _text(sheet_name)
+    if name not in PRICE_TABS:
+        raise SheetError("Choose Scooty or Cells.")
+    parsed = _price_day(day)
+    label = parsed.strftime("%d %b %Y")
+    code = _text(code)
+    if not code:
+        raise SheetError("Product code is required.")
+    product_row = Product.objects.filter(product_code=code).select_related("category").first()
+    if not product_row:
+        raise SheetError("This product code is not on the price list.")
+    bucket = price_bucket(product_row.category.name if product_row.category_id else "")
+    if bucket != name:
+        raise SheetError("This product belongs on the other price sheet.")
+    try:
+        gst_n = Decimal(str(gst if gst not in (None, "") else 0))
+        price_n = Decimal(str(price if price not in (None, "") else 0))
+    except InvalidOperation as exc:
+        raise SheetError("Enter a valid price.") from exc
+    if price_n < 0 or gst_n < 0:
+        raise SheetError("Price cannot be negative.")
+    full = (price_n * (Decimal("1") + gst_n / Decimal("100"))).quantize(Decimal("0.01"))
+    item = {
+        "date": label,
+        "code": code,
+        "product": _text(product) or product_row.product_name,
+        "gst": f"{gst_n:.2f}",
+        "price": f"{price_n:.2f}",
+        "full_price": f"{full:.2f}",
+    }
+    service, sheet_id, _email = _service()
+    title = PRICE_TABS[name]
+    _ensure_named(service, sheet_id, [title])
+    existing = _read(service, sheet_id, title)
+    if not existing or _text(existing[0][0] if existing[0] else "") != "Date":
+        _write_row(service, sheet_id, title, 1, PRICE_HEADER)
+        existing = [PRICE_HEADER]
+    row_number = None
+    for offset, row in enumerate(existing[1:], start=2):
+        if len(row) >= 2 and _text(row[0]) == label and _text(row[1]) == code:
+            row_number = offset
+            break
+    values = _price_values(item)
+    if row_number:
+        _write_row(service, sheet_id, title, row_number, values)
+    else:
+        _write_rows(service, sheet_id, title, len(existing) + 1, [values])
+    if parsed == timezone.localdate():
+        product_row.price = price_n
+        product_row.gst = gst_n
+        product_row.save(update_fields=["price", "gst"])
+    return item
+
+
 def _paint_price_tabs(service, sheet_id):
     ids = _sheet_ids(service, sheet_id)
     colors = {"Price · Scooty": "#2f6fed", "Price · Cells": "#059669"}
