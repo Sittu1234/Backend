@@ -188,6 +188,7 @@ def today_price_rows():
         full = (price * (Decimal("1") + gst / Decimal("100"))).quantize(Decimal("0.01"))
         buckets[bucket].append(
             {
+                "id": product.id,
                 "date": today,
                 "code": product.product_code,
                 "product": product.product_name,

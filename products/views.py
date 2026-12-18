@@ -88,12 +88,16 @@ class ProductViewSet(viewsets.ModelViewSet):
             history = read_price_history()
         except SheetError:
             history = {}
+        code_ids = dict(Product.objects.values_list("product_code", "id"))
         sheets = []
         for name in ("Scooty", "Cells"):
-            saved = history.get(name) or []
-            seen = {(row.get("date"), row.get("code")) for row in saved}
-            live = [row for row in buckets[name] if (row["date"], row["code"]) not in seen]
-            sheets.append({"name": name, "tab": f"Price · {name}", "items": live + saved})
+            older = []
+            for row in history.get(name) or []:
+                if row.get("date") == today:
+                    continue
+                row["id"] = code_ids.get(row.get("code"))
+                older.append(row)
+            sheets.append({"name": name, "tab": f"Price · {name}", "items": buckets[name] + older})
         return Response(
             {
                 "date": today,
