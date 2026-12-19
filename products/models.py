@@ -55,6 +55,25 @@ class Product(models.Model):
         return f"{self.product_code} – {self.product_name}"
 
 
+class PriceChange(models.Model):
+    """One row per product per day, written only when the price or GST changes."""
+
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="price_changes")
+    on_date = models.DateField(db_index=True)
+    price = models.DecimalField(max_digits=12, decimal_places=2)
+    gst = models.DecimalField(max_digits=5, decimal_places=2, default=18)
+    full_price = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        ordering = ["-on_date", "product__product_name"]
+        constraints = [
+            models.UniqueConstraint(fields=["product", "on_date"], name="product_price_change_day"),
+        ]
+
+    def __str__(self):
+        return f"{self.product.product_code} {self.on_date} {self.price}"
+
+
 class CatalogPdf(models.Model):
     title = models.CharField(max_length=200)
     category = models.CharField(max_length=80, blank=True)

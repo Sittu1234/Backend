@@ -1556,7 +1556,10 @@ PRICE_TABS = {"Scooty": "Price · Scooty", "Cells": "Price · Cells"}
 
 
 def _price_values(item):
-    return [item["date"], item["code"], item["product"], item["gst"], item["price"], item["full_price"]]
+    code = str(item["code"] or "")
+    if code.isdigit() and code.startswith("0"):
+        code = "'" + code
+    return [item["date"], code, item["product"], item["gst"], item["price"], item["full_price"]]
 
 
 def read_price_history():
@@ -1587,43 +1590,34 @@ def read_price_history():
 
 
 def publish_today_prices():
-    """Add or refresh today's Scooty and Cells prices. Older dates stay on the sheet."""
-    from products.catalog import today_price_rows
+    """Save today's price only where it changed. Older dates stay on the sheet."""
+    from decimal import Decimal
 
-    service, sheet_id, _email = _service()
-    today, buckets = today_price_rows()
-    _ensure_named(service, sheet_id, list(PRICE_TABS.values()))
-    saved = {}
-    end_col = _col(len(PRICE_HEADER) - 1)
-    for name, title in PRICE_TABS.items():
-        existing = _read(service, sheet_id, title)
-        if not existing or _text(existing[0][0] if existing[0] else "") != "Date":
-            _write_row(service, sheet_id, title, 1, PRICE_HEADER)
-            existing = [PRICE_HEADER]
-        index = {}
-        for offset, row in enumerate(existing[1:], start=2):
-            if len(row) < 2:
-                continue
-            index[(_text(row[0]), _text(row[1]))] = offset
-        updates = []
-        append = []
-        for item in buckets[name]:
-            values = _price_values(item)
-            key = (item["date"], item["code"])
-            if key in index:
-                row_number = index[key]
-                updates.append({"range": _a1(title, f"A{row_number}:{end_col}{row_number}"), "values": [values]})
-            else:
-                append.append(values)
-        if updates:
-            service.spreadsheets().values().batchUpdate(
-                spreadsheetId=sheet_id,
-                body={"valueInputOption": "USER_ENTERED", "data": updates},
-            ).execute()
-        if append:
-            _write_rows(service, sheet_id, title, len(existing) + 1, append)
-        saved[name] = {"updated": len(updates), "added": len(append), "items": len(buckets[name])}
-    _paint_price_tabs(service, sheet_id)
+    from products.catalog import capture_changed_prices, price_bucket
+
+    changed = capture_changed_prices()
+    today = timezone.localdate().strftime("%d %b %Y")
+    saved = {name: {"added": 0, "updated": 0} for name in PRICE_TABS}
+    for product, status in changed:
+        bucket = price_bucket(product.category.name if product.category_id else "")
+        if bucket not in saved:
+            continue
+        saved[bucket][status] = saved[bucket].get(status, 0) + 1
+        price = Decimal(product.price or 0)
+        gst = Decimal(product.gst or 0)
+        full = (price * (Decimal("1") + gst / Decimal("100"))).quantize(Decimal("0.01"))
+        item = {
+            "date": today,
+            "code": product.product_code,
+            "product": product.product_name,
+            "gst": f"{gst:.2f}",
+            "price": f"{price:.2f}",
+            "full_price": f"{full:.2f}",
+        }
+        try:
+            _write_price_row(bucket, item)
+        except SheetError:
+            continue
     return {"date": today, "saved": saved}
 
 
@@ -1654,7 +1648,11 @@ def save_price_entry(sheet_name, day, code, product, gst, price):
     code = _text(code)
     if not code:
         raise SheetError("Product code is required.")
-    product_row = Product.objects.filter(product_code=code).select_related("category").first()
+    from products.catalog import product_for_code
+
+    product_row = product_for_code(code, product)
+    if product_row:
+        product_row = Product.objects.filter(pk=product_row.pk).select_related("category").first()
     if not product_row:
         raise SheetError("This product code is not on the price list.")
     bucket = price_bucket(product_row.category.name if product_row.category_id else "")
@@ -1676,28 +1674,55 @@ def save_price_entry(sheet_name, day, code, product, gst, price):
         "price": f"{price_n:.2f}",
         "full_price": f"{full:.2f}",
     }
+    if parsed == timezone.localdate():
+        product_row.price = price_n
+        product_row.gst = gst_n
+        product_row.save(update_fields=["price", "gst"])
+    from products.catalog import remember_price
+
+    status = remember_price(product_row, parsed, price_n, gst_n)
+    item["status"] = status
+    if status == "same":
+        return item
+    try:
+        _write_price_row(name, item)
+    except SheetError:
+        item["sheet"] = "skipped"
+    return item
+
+
+def _write_price_row(sheet_name, item):
+    """Add or update one dated price row. Other dates stay on the sheet."""
     service, sheet_id, _email = _service()
-    title = PRICE_TABS[name]
+    title = PRICE_TABS[sheet_name]
     _ensure_named(service, sheet_id, [title])
     existing = _read(service, sheet_id, title)
     if not existing or _text(existing[0][0] if existing[0] else "") != "Date":
         _write_row(service, sheet_id, title, 1, PRICE_HEADER)
         existing = [PRICE_HEADER]
+    from products.catalog import product_code_key
+
+    wanted_name = " ".join(str(item["product"] or "").split()).casefold()
+    code_matches = []
     row_number = None
     for offset, row in enumerate(existing[1:], start=2):
-        if len(row) >= 2 and _text(row[0]) == label and _text(row[1]) == code:
+        if len(row) < 2 or _text(row[0]) != item["date"]:
+            continue
+        sheet_code = _text(row[1])
+        if sheet_code != item["code"] and product_code_key(sheet_code) != product_code_key(item["code"]):
+            continue
+        sheet_name = " ".join(_text(row[2] if len(row) > 2 else "").split()).casefold()
+        if sheet_code == item["code"] or (wanted_name and sheet_name == wanted_name):
             row_number = offset
             break
+        code_matches.append(offset)
+    if row_number is None and len(code_matches) == 1:
+        row_number = code_matches[0]
     values = _price_values(item)
     if row_number:
         _write_row(service, sheet_id, title, row_number, values)
     else:
         _write_rows(service, sheet_id, title, len(existing) + 1, [values])
-    if parsed == timezone.localdate():
-        product_row.price = price_n
-        product_row.gst = gst_n
-        product_row.save(update_fields=["price", "gst"])
-    return item
 
 
 def _paint_price_tabs(service, sheet_id):

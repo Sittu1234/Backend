@@ -79,30 +79,18 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"])
     def price_list(self, request):
-        from enterprise.google_sheet import SheetError, read_price_history
-        from products.catalog import today_price_rows
+        from products.catalog import price_history_rows
 
-        today, buckets = today_price_rows()
-        history = {}
-        try:
-            history = read_price_history()
-        except SheetError:
-            history = {}
-        code_ids = dict(Product.objects.values_list("product_code", "id"))
-        sheets = []
-        for name in ("Scooty", "Cells"):
-            older = []
-            for row in history.get(name) or []:
-                if row.get("date") == today:
-                    continue
-                row["id"] = code_ids.get(row.get("code"))
-                older.append(row)
-            sheets.append({"name": name, "tab": f"Price · {name}", "items": buckets[name] + older})
+        today, buckets = price_history_rows()
+        sheets = [
+            {"name": name, "tab": f"Price · {name}", "items": buckets[name]}
+            for name in ("Scooty", "Cells")
+        ]
         return Response(
             {
                 "date": today,
                 "title": "Price List",
-                "note": "Full price includes GST. Update today saves this date on the Scooty and Cells sheets.",
+                "note": "Click a date to see that day's price. A later day keeps the same price until it changes.",
                 "sheets": sheets,
             }
         )
