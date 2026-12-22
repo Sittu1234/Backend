@@ -41,6 +41,7 @@ from .services import (
     can_review_attendance,
     gps_schema_ready,
     close_forgotten_checkouts,
+    mark_attendance_event,
     record_punch,
     now_local,
     refresh_day,
@@ -136,7 +137,18 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         except Exception:
             pass
         try:
-            saved = record_punch(request.user, event_type)
+            if gps_schema_ready():
+                rec, event = mark_attendance_event(
+                    request,
+                    event_type,
+                    latitude=request.data.get("latitude"),
+                    longitude=request.data.get("longitude"),
+                    accuracy=request.data.get("accuracy"),
+                )
+                saved = AttendanceSerializer(rec).data
+                saved["event"] = AttendanceEventSerializer(event).data
+            else:
+                saved = record_punch(request.user, event_type)
             try:
                 log_activity(request.user, str(event_type), "Attendance", saved.get("id"), f"{event_type} {saved.get('date')}")
             except Exception:

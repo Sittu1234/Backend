@@ -509,6 +509,9 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
     if AttendanceEvent.objects.filter(user=user, date=day, event_type=event_type).exists():
         raise ValidationError({"detail": "This attendance event is already submitted for today."})
 
+    if event_type == AttendanceEvent.EventType.CHECK_IN and Attendance.objects.filter(user=user, date=day, check_in__isnull=False).exists():
+        raise ValidationError({"detail": "Already checked in today."})
+
     if event_type == AttendanceEvent.EventType.CHECK_OUT:
         if not AttendanceEvent.objects.filter(
             user=user, date=day, event_type=AttendanceEvent.EventType.CHECK_IN
@@ -534,9 +537,8 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
         except (TypeError, ValueError):
             raise ValidationError({"detail": "Invalid GPS coordinates."})
 
-    has_office = OfficeLocation.objects.filter(is_active=True).exists()
-    if settings.require_gps and has_office and (lat is None or lng is None):
-        raise ValidationError({"detail": "GPS location is required to mark attendance."})
+    if lat is None or lng is None:
+        raise ValidationError({"detail": "Location is required to mark attendance. Allow location access and retry."})
 
     office, distance = None, None
     inside = False
@@ -544,57 +546,41 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
     flagged = False
     flag_reason = ""
 
-    if lat is not None:
-        office, distance = nearest_office(lat, lng)
-        if not office:
-            gps_status = AttendanceEvent.GpsStatus.UNAVAILABLE
+    office, distance = nearest_office(lat, lng)
+    if not office:
+        gps_status = AttendanceEvent.GpsStatus.OK
+        flag_reason = "No office pin is saved. Check-in location was recorded."
+    else:
+        gps_status = AttendanceEvent.GpsStatus.OK
+        if acc is not None and acc > settings.max_accuracy_m:
+            gps_status = AttendanceEvent.GpsStatus.INACCURATE
             flagged = True
-            flag_reason = "Office geofence is not configured. Time was recorded without distance check."
-        else:
-            gps_status = AttendanceEvent.GpsStatus.OK
-            if acc is not None and acc > settings.max_accuracy_m:
-                gps_status = AttendanceEvent.GpsStatus.INACCURATE
-                _record_attempt(user, day, event_type, lat, lng, acc, distance, "accuracy", "GPS accuracy is insufficient.")
-                raise ValidationError(
-                    {
-                        "detail": f"GPS accuracy is {int(acc)} m. Required within {settings.max_accuracy_m} m. Move outdoors and retry."
-                    }
-                )
-            inside = distance is not None and distance <= office.radius_m
-            if not inside:
-                gps_status = AttendanceEvent.GpsStatus.OUTSIDE
-                _record_attempt(
-                    user,
-                    day,
-                    event_type,
-                    lat,
-                    lng,
-                    acc,
-                    distance,
-                    "geofence",
-                    f"Outside office by {int(distance or 0)} m (allowed {office.radius_m} m).",
-                )
-                _notify_admins(
-                    "Outside geofence attempt",
-                    f"{user.name} tried {event_type.replace('_', ' ')} {int(distance or 0)} m from {office.name}.",
-                )
-                raise ValidationError(
-                    {
-                        "detail": "You are outside the office location.",
-                        "code": "OUTSIDE_GEOFENCE",
-                        "distance_m": round(distance, 1) if distance is not None else None,
-                        "radius_m": office.radius_m,
-                        "office": office.name,
-                    }
-                )
-            if distance and distance > 50000:
-                flagged = True
-                flag_reason = "Distance from office exceeds 50 km; possible spoofed location."
-                gps_status = AttendanceEvent.GpsStatus.SUSPECT
-            if acc is not None and acc < 1:
-                flagged = True
-                flag_reason = (flag_reason + " ").strip() + "Unusually precise GPS reading flagged for review."
-                gps_status = AttendanceEvent.GpsStatus.SUSPECT
+            flag_reason = f"GPS accuracy is {int(acc)} m."
+            _record_attempt(user, day, event_type, lat, lng, acc, distance, "accuracy", "GPS accuracy is low. Location was still recorded.")
+        inside = distance is not None and distance <= office.radius_m
+        if not inside:
+            gps_status = AttendanceEvent.GpsStatus.OUTSIDE
+            flagged = True
+            flag_reason = (flag_reason + " ").strip() + f"Checked in {int(distance or 0)} m from {office.name}."
+            _record_attempt(
+                user,
+                day,
+                event_type,
+                lat,
+                lng,
+                acc,
+                distance,
+                "geofence",
+                f"Checked in outside {office.name} by {int(distance or 0)} m. Location was recorded.",
+            )
+        if distance and distance > 50000:
+            flagged = True
+            flag_reason = "Distance from office exceeds 50 km; possible spoofed location."
+            gps_status = AttendanceEvent.GpsStatus.SUSPECT
+        if acc is not None and acc < 1:
+            flagged = True
+            flag_reason = (flag_reason + " ").strip() + "Unusually precise GPS reading flagged for review."
+            gps_status = AttendanceEvent.GpsStatus.SUSPECT
 
     address = ""
     if lat is not None:
