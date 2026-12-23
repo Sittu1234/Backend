@@ -19,7 +19,6 @@ from company.models import CompanyEvent
 from enterprise.models import LeaveRequest
 
 from .models import Attendance, AttendanceEvent
-from .geo import reverse_geocode
 from .services import can_review_attendance, gps_schema_ready, staff_queryset
 
 WEEKDAY = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -85,14 +84,6 @@ def _place(event):
     lng = getattr(event, "longitude", None)
     if lat is None or lng is None:
         return ""
-    resolved = reverse_geocode(lat, lng)
-    if resolved:
-        event.address = resolved[:255]
-        try:
-            event.save(update_fields=["address"])
-        except Exception:
-            pass
-        return resolved[:255]
     return f"{lat}, {lng}"
 
 

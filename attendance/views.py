@@ -274,7 +274,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         status_f = request.query_params.get("status")
         employee = request.query_params.get("employee")
         try:
-            staff_qs = staff_queryset(request.user).order_by("name")
+            staff_qs = staff_queryset(request.user).select_related("hr_profile", "hr_profile__department").order_by("name")
             if role:
                 staff_qs = staff_qs.filter(role=role)
             if employee:
@@ -333,7 +333,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         by_user = {}
         if gps_schema_ready():
             try:
-                for e in AttendanceEvent.objects.filter(date=day, user_id__in=[u.id for u in staff]):
+                for e in AttendanceEvent.objects.filter(date=day, user_id__in=[u.id for u in staff]).select_related("user", "office"):
                     by_user.setdefault(e.user_id, {})[e.event_type] = e
             except Exception:
                 try:
@@ -342,6 +342,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                     pass
 
         rows = []
+        settings_obj = AttendanceSettings.load()
         for u in staff:
             rec = records.get(u.id)
             ev = by_user.get(u.id, {})
@@ -365,7 +366,7 @@ class AttendanceViewSet(viewsets.ModelViewSet):
                 if hour_status == "half_day" and status == "present":
                     status = "half_day"
             try:
-                process = attendance_process(rec) if rec else attendance_process(None)
+                process = attendance_process(rec, settings_obj) if rec else attendance_process(None, settings_obj)
             except Exception:
                 process = {
                     "day_type": "half_day" if status == "half_day" else ("full_day" if check_in and check_out else ("in_progress" if check_in else "unmarked")),
@@ -532,6 +533,45 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             qs = qs.filter(event_type=event_type)
         return Response(AttendanceEventSerializer(qs[:500], many=True).data)
 
+    @action(detail=False, methods=["get"], permission_classes=[CanReviewAttendance])
+    def trend(self, request):
+        raw = request.query_params.get("date") or today_date().isoformat()
+        try:
+            end = datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
+        except ValueError:
+            end = today_date()
+        start = end - timedelta(days=6)
+        staff_ids = list(staff_queryset(request.user).values_list("id", flat=True))
+        total = len(staff_ids)
+        marked = {start + timedelta(days=i): 0 for i in range(7)}
+        if staff_ids:
+            rows = Attendance.objects.filter(date__gte=start, date__lte=end, user_id__in=staff_ids).only(
+                "user_id", "date", "status", "check_in", "check_out"
+            )
+            seen = set()
+            for rec in rows:
+                key = (rec.user_id, rec.date)
+                if key in seen:
+                    continue
+                seen.add(key)
+                status = rec.status or ""
+                if status in ("leave", "absent"):
+                    continue
+                if rec.check_in or status in ("present", "half_day"):
+                    marked[rec.date] = marked.get(rec.date, 0) + 1
+        points = []
+        for i in range(7):
+            day = start + timedelta(days=i)
+            count = marked.get(day, 0)
+            points.append(
+                {
+                    "date": day.isoformat(),
+                    "label": day.strftime("%d %b").lstrip("0"),
+                    "pct": round((count / total) * 100) if total else 0,
+                }
+            )
+        return Response({"rows": points})
+
     @action(detail=False, methods=["get"])
     def history(self, request):
         try:
@@ -553,11 +593,13 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             data = AttendanceSerializer(qs.order_by("-date")[:200], many=True).data
             events = []
             if gps_schema_ready():
-                event_qs = AttendanceEvent.objects.filter(date__gte=date_from)
+                event_qs = AttendanceEvent.objects.filter(date__gte=date_from).select_related("user", "office")
                 if not can_review_attendance(request.user):
                     event_qs = event_qs.filter(user=request.user)
                 elif user_id:
                     event_qs = event_qs.filter(user_id=user_id)
+                else:
+                    event_qs = event_qs.filter(user__in=staff_queryset(request.user))
                 if date_to:
                     event_qs = event_qs.filter(date__lte=date_to)
                 events = AttendanceEventSerializer(event_qs.order_by("-date", "event_type")[:400], many=True).data

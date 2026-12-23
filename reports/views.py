@@ -12,6 +12,7 @@ from accounts.models import User
 from customers.models import Customer
 from invoices.models import ProformaInvoice
 from attendance.models import Attendance
+from attendance.services import can_review_attendance, staff_queryset
 from core.scoping import dealer_queryset, invoice_queryset
 
 
@@ -49,7 +50,7 @@ def _tax_totals(qs):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def dashboard(request):
-    now = timezone.now()
+    now = timezone.localtime()
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     qs = _base_qs(request)
     billed = _invoiced_qs(request)
@@ -75,6 +76,7 @@ def dashboard(request):
         sgst=Sum("sgst_amount"),
         igst=Sum("igst_amount"),
         gst=Sum("gst_amount"),
+        sales=Sum("grand_total"),
     )
     today = timezone.localdate()
     attendance_today = []
@@ -85,6 +87,10 @@ def dashboard(request):
             .select_related("user")
             .order_by("user__name")
         )
+        if can_review_attendance(request.user):
+            recs = recs.filter(user__in=staff_queryset(request.user))
+        else:
+            recs = recs.filter(user=request.user)
         for rec in recs:
             try:
                 attendance_today.append(
@@ -109,20 +115,31 @@ def dashboard(request):
     if request.user.is_sales:
         vendors = vendors.none()
     sales_team = User.objects.filter(role=User.Role.SALES, is_active=True)
-    today_att = Attendance.objects.filter(date=today)
-    mine = Attendance.objects.filter(user=request.user, date=today).first()
+    dealer_count = dealers.count()
+    sales_team_count = sales_team.count()
+    present_today = sum(1 for row in attendance_today if row.get("status") == Attendance.Status.PRESENT)
+    absent_today = sum(1 for row in attendance_today if row.get("status") == Attendance.Status.ABSENT)
+    sales_marked = sum(1 for row in attendance_today if row.get("user_role") == User.Role.SALES)
+    mine = next((row for row in attendance_today if row.get("user") == request.user.id), None)
+    if mine is None:
+        mine_rec = Attendance.objects.filter(user=request.user, date=today).first()
+        mine = {
+            "status": mine_rec.status if mine_rec else "unmarked",
+            "check_in": mine_rec.check_in.strftime("%H:%M:%S") if mine_rec and mine_rec.check_in else None,
+            "check_out": mine_rec.check_out.strftime("%H:%M:%S") if mine_rec and mine_rec.check_out else None,
+        }
     return Response(
         {
             "total_invoices": billed.count(),
-            "total_customers": dealers.count(),
-            "total_dealers": dealers.count(),
+            "total_customers": dealer_count,
+            "total_dealers": dealer_count,
             "total_vendors": vendors.count(),
-            "sales_team_count": sales_team.count(),
-            "present_today": today_att.filter(status=Attendance.Status.PRESENT).count(),
-            "absent_today": today_att.filter(status=Attendance.Status.ABSENT).count(),
+            "sales_team_count": sales_team_count,
+            "present_today": present_today,
+            "absent_today": absent_today,
             "attendance_today": attendance_today,
-            "unmarked_today": max(sales_team.count() - today_att.filter(user__role=User.Role.SALES).count(), 0),
-            "monthly_sales": float(this_month.aggregate(s=Sum("grand_total"))["s"] or 0),
+            "unmarked_today": max(sales_team_count - sales_marked, 0),
+            "monthly_sales": float(tax["sales"] or 0),
             "pending_quotations": pending.count(),
             "monthly_taxable": float(tax["taxable"] or 0),
             "monthly_cgst": float(tax["cgst"] or 0),
@@ -130,9 +147,9 @@ def dashboard(request):
             "monthly_igst": float(tax["igst"] or 0),
             "monthly_gst": float(tax["gst"] or 0),
             "my_attendance": {
-                "status": mine.status if mine else "unmarked",
-                "check_in": mine.check_in.strftime("%H:%M:%S") if mine and mine.check_in else None,
-                "check_out": mine.check_out.strftime("%H:%M:%S") if mine and mine.check_out else None,
+                "status": mine.get("status") or "unmarked",
+                "check_in": mine.get("check_in"),
+                "check_out": mine.get("check_out"),
             },
             "monthly_graph": [
                 {

@@ -165,6 +165,11 @@ def scoped_leads(user):
         "campaign",
         "assigned_department",
         "import_batch",
+    ).prefetch_related(
+        "call_notes__author",
+        "followups__assigned_to",
+        "followups__created_by",
+        "followups__lead",
     )
     if user.can_view_all_leads:
         return qs

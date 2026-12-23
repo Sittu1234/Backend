@@ -1,4 +1,5 @@
 import threading
+import time
 from datetime import datetime, time as dtime, timedelta
 
 from django.db import connection, transaction
@@ -21,6 +22,7 @@ from .models import (
 
 
 _GPS_SCHEMA = None
+_LAST_AUTO_CLOSE = 0.0
 
 
 def gps_schema_ready():
@@ -171,6 +173,11 @@ def close_forgotten_checkouts(now=None):
     A punch is closed only when check-in is before 7:00 PM and check-out is still empty.
     Today waits until 7:00 PM. Earlier dates are closed on the next run.
     """
+    global _LAST_AUTO_CLOSE
+    stamp = time.time()
+    if stamp - _LAST_AUTO_CLOSE < 60:
+        return 0
+    _LAST_AUTO_CLOSE = stamp
     now = timezone.localtime(now or now_local())
     today_d = now.date()
     clock = now.time().replace(microsecond=0)

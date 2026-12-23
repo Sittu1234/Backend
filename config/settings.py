@@ -87,7 +87,7 @@ if DATABASE_URL:
         "default": dj_database_url.parse(
             DATABASE_URL,
             conn_max_age=0 if pooled else 600,
-            conn_health_checks=True,
+            conn_health_checks=not pooled,
             ssl_require=neon_or_ssl,
         )
     }

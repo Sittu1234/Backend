@@ -37,7 +37,9 @@ def _render_template(tpl: str, invoice) -> str:
 
 
 class ProformaInvoiceViewSet(viewsets.ModelViewSet):
-    queryset = ProformaInvoice.objects.select_related("customer", "created_by").prefetch_related(
+    queryset = ProformaInvoice.objects.select_related(
+        "customer", "customer__created_by", "customer__assigned_to", "created_by"
+    ).prefetch_related(
         "items__product", "dispatches__sent_by"
     )
     serializer_class = ProformaInvoiceSerializer
@@ -48,7 +50,9 @@ class ProformaInvoiceViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         return invoice_queryset(
-            ProformaInvoice.objects.select_related("customer", "created_by").prefetch_related(
+            ProformaInvoice.objects.select_related(
+                "customer", "customer__created_by", "customer__assigned_to", "created_by"
+            ).prefetch_related(
                 "items__product", "dispatches__sent_by"
             ),
             self.request.user,

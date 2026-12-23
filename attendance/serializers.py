@@ -54,7 +54,11 @@ class AttendanceSerializer(serializers.ModelSerializer):
 
     def get_process(self, obj):
         try:
-            return attendance_process(obj)
+            settings = self.context.get("att_settings")
+            if settings is None:
+                settings = AttendanceSettings.load()
+                self.context["att_settings"] = settings
+            return attendance_process(obj, settings)
         except Exception:
             return None
 
