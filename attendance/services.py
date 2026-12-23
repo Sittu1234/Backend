@@ -585,6 +585,8 @@ def mark_attendance_event(request, event_type, latitude=None, longitude=None, ac
     address = ""
     if lat is not None:
         address = reverse_geocode(lat, lng, settings.geocoding_provider)
+        if not address:
+            address = reverse_geocode(lat, lng, settings.geocoding_provider)
     if not address:
         address = "Address unavailable"
 

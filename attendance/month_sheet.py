@@ -18,8 +18,9 @@ from accounts.models import User
 from company.models import CompanyEvent
 from enterprise.models import LeaveRequest
 
-from .models import Attendance
-from .services import can_review_attendance, staff_queryset
+from .models import Attendance, AttendanceEvent
+from .geo import reverse_geocode
+from .services import can_review_attendance, gps_schema_ready, staff_queryset
 
 WEEKDAY = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -74,6 +75,27 @@ def _clock(value):
     return str(value)[:5]
 
 
+def _place(event):
+    if not event:
+        return ""
+    address = (getattr(event, "address", "") or "").strip()
+    if address and address != "Address unavailable":
+        return address
+    lat = getattr(event, "latitude", None)
+    lng = getattr(event, "longitude", None)
+    if lat is None or lng is None:
+        return ""
+    resolved = reverse_geocode(lat, lng)
+    if resolved:
+        event.address = resolved[:255]
+        try:
+            event.save(update_fields=["address"])
+        except Exception:
+            pass
+        return resolved[:255]
+    return f"{lat}, {lng}"
+
+
 def build_month_sheet(viewer, year=None, month=None, employee_id=None):
     year, month, start, end, today = _month_bounds(year, month)
     employees = _employees(viewer, employee_id)
@@ -115,6 +137,19 @@ def build_month_sheet(viewer, year=None, month=None, employee_id=None):
         for rec in Attendance.objects.filter(user_id__in=emp_ids, date__gte=start, date__lte=end):
             att_map[(rec.user_id, rec.date)] = rec
 
+    loc_map = {}
+    if emp_ids and gps_schema_ready():
+        try:
+            for ev in AttendanceEvent.objects.filter(
+                user_id__in=emp_ids,
+                date__gte=start,
+                date__lte=end,
+                event_type=AttendanceEvent.EventType.CHECK_IN,
+            ):
+                loc_map[(ev.user_id, ev.date)] = ev
+        except Exception:
+            loc_map = {}
+
     leaves = defaultdict(str)
     if emp_ids:
         lqs = LeaveRequest.objects.filter(
@@ -139,6 +174,7 @@ def build_month_sheet(viewer, year=None, month=None, employee_id=None):
         for meta in days:
             day = date.fromisoformat(meta["date"])
             rec = att_map.get((emp.id, day))
+            punch = loc_map.get((emp.id, day))
             leave_kind = leaves.get((emp.id, day), "")
             status = ""
             mark = MARK["unmarked"]
@@ -182,6 +218,10 @@ def build_month_sheet(viewer, year=None, month=None, employee_id=None):
                 "leave": leave_kind,
                 "holiday": meta.get("holiday") or "",
                 "is_sunday": meta["is_sunday"],
+                "location": _place(punch) if check_in else "",
+                "latitude": str(punch.latitude) if punch and punch.latitude is not None else None,
+                "longitude": str(punch.longitude) if punch and punch.longitude is not None else None,
+                "address": (punch.address or "") if punch else "",
             }
             cells.append(cell)
 
@@ -263,6 +303,26 @@ def month_sheet_excel_response(payload):
                 ws.cell(excel_row, 7 + i).alignment = Alignment(horizontal="center")
     ws.freeze_panes = "G3"
     ws.column_dimensions["A"].width = 22
+
+    loc = wb.create_sheet("Check-in locations")
+    loc.append(["Employee", "Emp ID", "Date", "Check-in", "Location"])
+    for cell in loc[1]:
+        cell.font = Font(bold=True, color="173B65")
+    for row in payload["rows"]:
+        for cell in row["cells"]:
+            if not cell.get("check_in"):
+                continue
+            loc.append([
+                row["name"],
+                row["employee_id"],
+                cell["date"],
+                cell["check_in"],
+                cell.get("location") or "Location not saved",
+            ])
+    loc.column_dimensions["A"].width = 22
+    loc.column_dimensions["C"].width = 14
+    loc.column_dimensions["E"].width = 55
+
     buf = BytesIO()
     wb.save(buf)
     buf.seek(0)
